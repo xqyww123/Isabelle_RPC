@@ -156,10 +156,11 @@ signature CONTEXT_CALLBACKS = sig
   (* Context.entries_of_names: entry_of_name of each (kind, name), in order *)
   val make_entries_of_names_callback : context_unpacker -> Remote_Procedure_Calling.callback'
   val make_theory_long_name_and_path_callback : context_unpacker -> Remote_Procedure_Calling.callback'
-  (* Experience memory: goal_patterns -> minimal-antichain constituent theories
-     [(theory long name, 16-byte theory hash)].  Raises on any unparseable
-     pattern; batch callers wanting per-record reporting wrap it in Exn.capture. *)
-  val experience_constituents : Context.generic -> string list -> (string * Theory_Hash.hash) list
+  (* Experience memory: goal_patterns -> (minimal-antichain constituent theories
+     [(theory long name, 16-byte theory hash)], a message for each pattern that
+     cannot be read).  With any message the theories are []. *)
+  val experience_constituents : Context.generic -> string list ->
+        (string * Theory_Hash.hash) list * string list
   val make_experience_constituents_callback : context_unpacker -> Remote_Procedure_Calling.callback'
   (* Experience memory: (query patterns, [(uk, experience patterns)]) ->
      [(uk, hit_rate)] for experiences with a positive relaxed bidirectional
@@ -1150,11 +1151,13 @@ fun mk_enumeration_callback name (ctxt_unpack : context_unpacker) body =
    ancestor theory is dropped when a descendant that imports it is also present
    (sound because the loaded set is import-closed).  Python XORs the returned
    hashes into the 16-byte key prefix and stores the list as the record's
-   theory_constituents (which drives experience availability). *)
+   theory_constituents (which drives experience availability).  A pattern that
+   cannot be read is answered by its message, not raised: the writer refuses the
+   write with it (FORMALIZATION_EXPERIENCE_PLAN.md §4.2 in Semantic_Embedding). *)
 fun experience_constituents context (pattern_strs : string list)
-    : (string * Theory_Hash.hash) list =
+    : (string * Theory_Hash.hash) list * string list =
   let
-    (* Fail-fast: reject if any goal_pattern is unparseable EVEN AFTER
+    (* Reject the write if any goal_pattern is unparseable EVEN AFTER
        parse_patterns' fallbacks (bracket-completion, deschematize wildcarding) —
        a pattern rescued by approximation counts as parsed. parse_patterns drops a
        genuine failure (its term list is []) WITHOUT raising, so `null` flags it;
@@ -1182,28 +1185,29 @@ fun experience_constituents context (pattern_strs : string list)
       end
     val parsed = map (fn pat => (pat, #1 (parse_patterns context ([pat], [])))) pattern_strs
     val failed = map_filter (fn (pat, ts) => if null ts then SOME pat else NONE) parsed
-    val _ = if null failed then () else error (String.concatWith "\n\n" (map parse_error failed))
-    val term_pats = maps snd parsed
-    val tab : Theory_Hash.hash Symtab.table =
-      fold (fn t => fold (fn (n, h) => Symtab.update (n, h))
-                         (#2 (Universal_Key.compute_constituents context t)))
-           term_pats Symtab.empty
-    val consts = Symtab.dest tab
-    (* resolve each theory against the context, not a process-wide registry: every
-       constituent is the context's theory or one of its ancestors, including the
-       unfinished theory itself and theories no registry holds (loaded from source
-       by PIDE, or of a theories section still being built).  Unresolvable -> keep,
-       cannot compare.  Keep the maximal ones. *)
-    val ctxt = Context.proof_of context
-    val items =
-      map (fn (n, h) => (n, h, try (Theory.resolve_theory ctxt) (n, Position.none))) consts
-    fun is_max (ni, _, SOME ti) =
-          not (exists (fn (nj, _, tj_opt) =>
-                 nj <> ni andalso
-                 (case tj_opt of SOME tj => Context.subthy (ti, tj) | NONE => false))
-               items)
-      | is_max (_, _, NONE) = true
-  in map (fn (n, h, _) => (n, h)) (filter is_max items) end
+    fun maximal_constituents () =
+      let
+        val tab : Theory_Hash.hash Symtab.table =
+          fold (fn t => fold (fn (n, h) => Symtab.update (n, h))
+                             (#2 (Universal_Key.compute_constituents context t)))
+               (maps snd parsed) Symtab.empty
+        val consts = Symtab.dest tab
+        (* resolve each theory against the context, not a process-wide registry: every
+           constituent is the context's theory or one of its ancestors, including the
+           unfinished theory itself and theories no registry holds (loaded from source
+           by PIDE, or of a theories section still being built).  Unresolvable -> keep,
+           cannot compare.  Keep the maximal ones. *)
+        val ctxt = Context.proof_of context
+        val items =
+          map (fn (n, h) => (n, h, try (Theory.resolve_theory ctxt) (n, Position.none))) consts
+        fun is_max (ni, _, SOME ti) =
+              not (exists (fn (nj, _, tj_opt) =>
+                     nj <> ni andalso
+                     (case tj_opt of SOME tj => Context.subthy (ti, tj) | NONE => false))
+                   items)
+          | is_max (_, _, NONE) = true
+      in map (fn (n, h, _) => (n, h)) (filter is_max items) end
+  in if null failed then (maximal_constituents (), []) else ([], map parse_error failed) end
 
 fun make_experience_constituents_callback (ctxt_unpack : context_unpacker)
     : Remote_Procedure_Calling.callback' =
@@ -1211,7 +1215,7 @@ fun make_experience_constituents_callback (ctxt_unpack : context_unpacker)
     name = \<^unchecked_name>\<open>Experience.constituents\<close>,
     on_interrupt = Remote_Procedure_Calling.Reraise,
     arg_schema = unpackPair (ctxt_unpack, unpackList unpackString),
-    ret_schema = packList (packPair (packString, packBytes)),
+    ret_schema = packPair (packList (packPair (packString, packBytes)), packList packString),
     function = fn (context, pattern_strs) => experience_constituents context pattern_strs,
     timeout = NONE
   }

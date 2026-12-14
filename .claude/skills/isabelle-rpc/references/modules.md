@@ -260,8 +260,9 @@ rest. Cascade per term pattern: raw, then `(s)`, `s('a)`, `s ?x`, `?x s ?y`. Las
 this way is **kept**, with a warning. Diagnostics are marked up by `Inner_Syntax_Error`.
 
 **Two opposite failure policies over the same parser:** the query path *ignores* an
-unparseable pattern (warn + drop); `Experience.constituents` **fail-fasts** with an `error`,
-because silently ignoring a goal pattern would write a wrong experience record.
+unparseable pattern (warn + drop); `Experience.constituents` **refuses** the whole write,
+answering `([], one message per unreadable pattern)` instead of the constituents, because
+silently ignoring a goal pattern would write a wrong experience record.
 
 **By-name resolution.** The resolver `entry_of_name : Context.generic -> entity_kind * string ->
 {uk, name, pos, is_local} option` resolves one name of one kind by name only: no infra filter,
