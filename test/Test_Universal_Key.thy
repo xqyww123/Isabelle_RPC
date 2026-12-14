@@ -103,7 +103,41 @@ val _ =
   check "A2 forked although it collides with nothing"
     (Universal_Key.cache_scope_id thy_a2 = Universal_Key.cache_scope_id thy_a)
 
-(* 7. The XOR/WIP fold, on the byte vectors test_universal_key_prefix.py pins for
+(* 7. Sort classes are constituents.  Two siblings of base name Foo each declare a
+      class `cl`, so both carry the internal name Foo.cl; a term whose only name is
+      that class in a sort must name its own sibling, and the two prefixes must
+      differ -- the digest hashes the class by its internal name only. *)
+fun mk_cl long_name =
+  let
+    val thy0 = Theory.begin_theory (long_name, Position.none) [\<^theory>]
+    val thy1 = Sign.primitive_class (Binding.name "cl", []) thy0
+  in (thy1, Free ("x", TFree ("'a", [Sign.full_name thy1 (Binding.name "cl")]))) end
+val (thy_e, var_e) = mk_cl \<^unchecked_name>\<open>UK_Test_E.Foo\<close>
+val (thy_f, var_f) = mk_cl \<^unchecked_name>\<open>UK_Test_F.Foo\<close>
+val _ =
+  check "the two siblings do not share the class's internal name"
+    (var_e = var_f andalso var_e = Free ("x", TFree ("'a", [\<^unchecked_name>\<open>Foo.cl\<close>])))
+val _ =
+  check "E's sort class is not E's constituent"
+    (names_of thy_e var_e = [\<^unchecked_name>\<open>UK_Test_E.Foo\<close>])
+val _ =
+  check "F's sort class is not F's constituent"
+    (names_of thy_f var_f = [\<^unchecked_name>\<open>UK_Test_F.Foo\<close>])
+val _ =
+  check "two different sort classes give one XOR prefix"
+    (prefix_of thy_e var_e <> prefix_of thy_f var_f)
+val _ =
+  check "a schematic type variable's sort class is not a constituent"
+    (names_of thy_e (Var (("x", 0), TVar (("'a", 0), [\<^unchecked_name>\<open>Foo.cl\<close>])))
+     = [\<^unchecked_name>\<open>UK_Test_E.Foo\<close>])
+(* As in 3: read from a theory that merely imports E, the class's theory still
+   comes from the name space. *)
+val thy_e2 = Theory.begin_theory (\<^unchecked_name>\<open>UK_Test_E2.Bar\<close>, Position.none) [thy_e]
+val _ =
+  check "E's sort class follows the reading context rather than the name space"
+    (names_of thy_e2 var_e = [\<^unchecked_name>\<open>UK_Test_E.Foo\<close>])
+
+(* 8. The XOR/WIP fold, on the byte vectors test_universal_key_prefix.py pins for
       Python's xor_theory_prefix: the two folds must agree, since Python re-keys
       stored records with its own (semantics.py's migration). *)
 fun bytes l = Word8Vector.fromList (map Word8.fromInt l)

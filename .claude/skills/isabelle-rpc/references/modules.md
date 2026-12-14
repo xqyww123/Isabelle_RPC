@@ -172,11 +172,14 @@ val make_key_of_theorems_callback' : thm_uk_cache option -> context_unpacker -> 
 Critical invariants:
 
 - **A theorem key's 16-byte prefix is NOT a theory hash.** It is the XOR of the *constituent*
-  theories' hashes (the defining theories of every constant and type in `Thm.prop_of`),
-  because a thm's true defining theory is unrecoverable. Never look it up as a theory, and
-  **prefix range scans must skip thm/rule keys**.
-- The defining theory is the leading qualifier of the qualified name (`HOL.conj → HOL`);
-  unqualified Pure primitives belong to `Pure`.
+  theories' hashes (the defining theories of every constant, type constructor and sort
+  class in `Thm.prop_of`), because a thm's true defining theory is unrecoverable. Never
+  look it up as a theory, and **prefix range scans must skip thm/rule keys**.
+- The defining theory of a constant, type constructor or class is the `#theory_long_name`
+  of its name-space entry (a theory LONG name), never the leading qualifier of the internal
+  name, which is only a theory BASE name (`GCD.semiring_gcd` has the qualifier `GCD` in both
+  `HOL.GCD` and `Zip_Benchmarks.GCD`). A proof-local entry (empty theory name) falls back
+  to the context's theory.
 - **WIP bit** = LSB of byte 0. For XOR keys it is OR'd across constituents, so a key is WIP
   iff any constituent is.
 - `retag_thm_key` is O(1) and byte-identical to the corresponding `key_of_*_rule'`, but it

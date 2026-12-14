@@ -1144,7 +1144,8 @@ fun mk_enumeration_callback name (ctxt_unpack : context_unpacker) body =
 
 (* --- Experience memory: minimal-antichain constituent theories of patterns ---
    Only the goal_patterns reach ML (name/description/experience stay Python-side).
-   Parse each pattern, union the defining theories of their constants+types, then
+   Parse each pattern, union the defining theories of their constants, type
+   constructors and sort classes (Universal_Key.compute_constituents), then
    reduce to the maximal theories under the import order (Context.subthy): an
    ancestor theory is dropped when a descendant that imports it is also present
    (sound because the loaded set is import-closed).  Python XORs the returned

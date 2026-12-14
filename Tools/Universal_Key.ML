@@ -23,9 +23,10 @@
     theory is overwritten by whoever retrieves the thm, the derivation id is
     <none>, the tags carry no provenance).  Their theory_hash is instead the
     XOR of the theory hashes of the proposition's *constituent* theories —
-    the defining theories of all constants and type constructors occurring in
-    Thm.prop_of (the same term thm128 digests) — making the key computable
-    from the thm alone and stable along whatever path the thm is reached.
+    the defining theories of all constants, type constructors and sort
+    classes occurring in Thm.prop_of (every name thm128 digests) — making the
+    key computable from the thm alone and stable along whatever path the thm
+    is reached.
     See "Constituent theories" in the implementation.
   - tag: 1-byte entity kind discriminator:
       0x01 = Constant, 0x02 = Theorem,
@@ -57,11 +58,13 @@
   the consequences are spelled out here:
 
   - Constituent theories.  The prefix is the XOR of the theory hashes of the
-    proposition's constituent theories — the defining theory of every constant
-    and type constructor in Thm.prop_of.  A constant/type's defining theory is
-    read off its Name_Space entry (#theory_long_name), the same source
-    key_of_ns_entity uses, and is therefore a theory LONG name.  NOT the leading
-    qualifier of the internal name: that qualifier is a theory BASE name, and
+    proposition's constituent theories — the defining theory of every constant,
+    type constructor and sort class in Thm.prop_of: every name thm128 hashes, so
+    two propositions that share a digest and a prefix are the same proposition.
+    A constant/type/class's defining theory is read off its Name_Space entry
+    (#theory_long_name), the same source key_of_ns_entity uses, and is
+    therefore a theory LONG name.  NOT the leading qualifier of the internal
+    name: that qualifier is a theory BASE name, and
     1,652 of AFP-ALL-4's 10,614 theories share one with another theory
     (BUG_UNIVERSAL_KEY_SHORT_NAME.md).
 
@@ -227,9 +230,9 @@ val cache_scope_id : theory -> int option
 val thm_constituents : Context.generic -> thm
                      -> Theory_Hash.hash * constituent list * constituents_report
 (* Constituent theories of an arbitrary term (the defining theories of its
-   constants and type constructors), same XOR-hash + sorted (long name, hash)
-   list as thm_constituents.  Exposed for experience-memory keys, whose patterns
-   are bare terms, not thms. *)
+   constants, type constructors and sort classes), same XOR-hash + sorted
+   (long name, hash) list as thm_constituents.  Exposed for experience-memory
+   keys, whose patterns are bare terms, not thms. *)
 val compute_constituents : Context.generic -> term
                          -> Theory_Hash.hash * constituent list * constituents_report
 (* Constituent list of a theorem/rule key built earlier in this session
@@ -475,12 +478,12 @@ fun default_thy_long_name context "" = Context.theory_long_name (Context.theory_
    The defining theory of a thm is in general unrecoverable (see the signature
    header).  Instead, the 16-byte theory-key component of theorem/rule keys is
    the XOR of the theory hashes of the proposition's constituent theories: the
-   defining theories of all constants and type constructors occurring in
-   Thm.prop_of (the same term Term_Digest.thm128 digests).  The key is thus
-   computable from the proposition and the cone it is read in, identical along
-   whatever path the thm is reached within that cone, and changes whenever any
-   constituent theory's content changes (automatic invalidation of derived
-   records).
+   defining theories of all constants, type constructors and sort classes
+   occurring in Thm.prop_of (the same term, and the same names,
+   Term_Digest.thm128 digests).  The key is thus computable from the
+   proposition and the cone it is read in, identical along whatever path the
+   thm is reached within that cone, and changes whenever any constituent
+   theory's content changes (automatic invalidation of derived records).
 
    LSB convention: hashes are XORed in full and the result's byte-0 LSB is then
    OR'd with the constituents' LSBs, so a key is WIP iff any constituent theory
@@ -541,14 +544,15 @@ fun xor_theory_prefix (hashes : Theory_Hash.hash list) : Theory_Hash.hash =
   in Word8Array.vector acc end
 
 (* The constituent theories of a proposition: the defining theories of its
-   constants and type constructors, deduplicated by theory long name before
-   the XOR, so a theory met twice does not cancel out. *)
+   constants, type constructors and sort classes, deduplicated by theory long
+   name before the XOR, so a theory met twice does not cancel out. *)
 fun compute_constituents (context : Context.generic) (prop : term)
     : Theory_Hash.hash * constituent list * constituents_report =
   let
     val const_space =
       Consts.space_of (Context.cases Sign.consts_of Proof_Context.consts_of context)
     val type_space = Context.cases Sign.type_space Proof_Context.type_space context
+    val class_space = Context.cases Sign.class_space Proof_Context.class_space context
 
     (* Constituent theories keyed by theory LONG name.  The defining theory comes
        from the name-space entry — the same source key_of_ns_entity uses — never
@@ -560,6 +564,7 @@ fun compute_constituents (context : Context.generic) (prop : term)
        only whichever of the two the walk met first. *)
     val seen_const : unit Strhashtab.table = Strhashtab.empty 32
     val seen_type  : unit Strhashtab.table = Strhashtab.empty 32
+    val seen_class : unit Strhashtab.table = Strhashtab.empty 8
     val skipped = Unsynchronized.ref 0
     val fallback = Unsynchronized.ref false
 
@@ -585,7 +590,8 @@ fun compute_constituents (context : Context.generic) (prop : term)
     (* NB: Term.Type qualified — the bare constructor name is shadowed by
        this structure's entity datatype. *)
     fun walk_typ (Term.Type (c, Ts)) = (add seen_type type_space c; List.app walk_typ Ts)
-      | walk_typ _ = ()
+      | walk_typ (TFree (_, S)) = List.app (add seen_class class_space) S
+      | walk_typ (TVar (_, S)) = List.app (add seen_class class_space) S
     fun walk (Const (c, T)) = (add seen_const const_space c; walk_typ T)
       | walk (Free (_, T)) = walk_typ T
       | walk (Var (_, T)) = walk_typ T
