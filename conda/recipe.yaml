@@ -228,6 +228,13 @@ requirements:
     - msgpack-python
     - platformdirs
     - watchdog
+  # rattler-build's name for conda-build's `run_constrained`.
+  run_constraints:
+    # NOT a dependency -- but IF isabelle-semantic-embedding is installed it must be
+    # >=0.7.0: from this release Universal_Key counts the theories of a statement's sort
+    # classes (c23250c), so an older library would compute keys its database was not
+    # written with, and silently miss those records.
+    - isabelle-semantic-embedding >=0.7.0
 
 tests:
   - python:
