@@ -68,7 +68,8 @@ val _ =
       against the context.  The unfinished theory is in no registry (Build commits
       a theory only when its ROOT theories section finishes, build.ML:185-187 in
       schedule_theories), so a registry lookup cannot place it above HOL.Nat and
-      keeps both. *)
+      keeps both.  A pattern that cannot be read is answered by its message, and
+      then no theory is answered. *)
 val _ =
   (case Context_Callbacks.experience_constituents (Context.Proof \<^context>)
           ["rpc_test_dep (Suc ?n)"] of
@@ -77,6 +78,16 @@ val _ =
       else error ("Test_Name_Spaces: the maximal constituent is " ^ quote name)
   | (cs, msgs) => error (cat_lines
       (("Test_Name_Spaces: not one maximal constituent: " ^ commas_quote (map #1 cs)) :: msgs)))
+
+val _ =
+  (case Context_Callbacks.experience_constituents (Context.Proof \<^context>)
+          ["rpc_test_dep (Suc ?n)", ")"] of
+    ([], [msg]) =>
+      if String.isPrefix "Could not parse pattern \")\"" msg then ()
+      else error ("Test_Name_Spaces: the message of an unreadable pattern is " ^ quote msg)
+  | (cs, msgs) => error (cat_lines
+      (("Test_Name_Spaces: for an unreadable pattern, not ([], [its message]) but theories " ^
+        commas_quote (map #1 cs) ^ " and these messages:") :: msgs)))
 
 in
 val _ = writeln "Test_Name_Spaces: all checks passed"
