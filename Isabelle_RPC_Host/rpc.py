@@ -112,6 +112,7 @@ class Connection:
         # retrieval closure, the enumeration mirrors) lives here and can never
         # outlive them into a later request.
         self.request_state: dict[str, Any] = {}
+        self.callback_handler: Callable[[str, Any], Awaitable[Any]] | None = None
 
     async def _feed_and_unpack(self) -> Any:
         """Read bytes from StreamReader, feed to Unpacker, return next msgpack object."""
@@ -180,7 +181,14 @@ class Connection:
             await self.writer.drain()
 
     async def callback(self, name: str, arg: Any) -> Any:
-        """Call an Isabelle callback function with 2-phase multiplexed protocol.
+        """Use the current request's handler, if set. Handlers forward via raw_callback."""
+        handler = self.callback_handler
+        if handler is not None:
+            return await handler(name, arg)
+        return await self.raw_callback(name, arg)
+
+    async def raw_callback(self, name: str, arg: Any) -> Any:
+        """Bypass the handler and call Isabelle using the 2-phase multiplexed protocol.
 
         Each callback gets a unique ID (tag > 0). The reader task routes
         responses by tag, so multiple callbacks can be in-flight concurrently
@@ -416,6 +424,7 @@ class Server:
                         return
                 finally:
                     # drop the request's state (e.g. enumeration mirrors) on every exit
+                    connection.callback_handler = None
                     connection.request_state = {}
         finally:
             connection._stop_reader()

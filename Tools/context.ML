@@ -114,11 +114,9 @@ signature CONTEXT_CALLBACKS = sig
   val accessible_entry_of_fact : Facts.T -> string -> Name_Space.entry option
   val parse_patterns : Context.generic -> string list * string list -> term list * typ list * string list
   val mk_name_filter : string list -> string -> bool
-  (* First arg = the expensive-match budget (caps full-prop subterm matching to bound
-     library-search cost).  Callers over a BOUNDED prep-built list (e.g. the
-     theorem-collection pattern-match gate) pass a budget >= the list length so it never
-     converts a true match into a measured non-match. *)
-  val mk_prop_pattern_matcher : int -> Proof.context -> term list -> typ list -> term -> bool
+  (* Whether a proposition matches every pattern.  Nothing bounds the number of
+     matches: a bound would drop true matches from a search. *)
+  val mk_prop_pattern_matcher : Proof.context -> term list -> typ list -> term -> bool
 
   (* For a dynamic fact, return its current members in the given context;
      for a static fact or a missing name, NONE.  Generalizes the previous
@@ -964,38 +962,50 @@ fun type_matches_in_type typ_inst (type_pat_infos : (typ * string list) list) T 
      type_pat_infos
   end
 
+(* A pattern c ?x1 ... ?xn with distinct variables, c no coercion: a beta-normal
+   proposition, as every fact's is, matches iff it holds c applied to n arguments or
+   more.  matches_subterm_relaxed ignores types, and an argument that is an abstraction
+   fits a variable applied to the bound variables.  Other patterns: NONE. *)
+fun simple_matcher ignores pat =
+  (case strip_comb pat of
+    (Const (c, _), args) =>
+      if Strhashtab.defined ignores c orelse not (forall is_Var args) orelse
+        has_duplicates (op =) (map (#1 o dest_Var) args) then NONE
+      else
+        let
+          fun applied 0 (Const (d, _)) = c = d
+            | applied n (f $ _) = n > 0 andalso applied (n - 1) f
+            | applied _ _ = false
+        in SOME (exists_subterm (applied (length args))) end
+  | _ => NONE)
+
 (* Build a prop filter from parsed term/type patterns.
    Returns (term -> bool). Always true when both lists are empty.
    Uses coercion-transparent matching: coercion wrappers in coercion_ignores
-   are skipped, and type matching is ignored. A budget limits the number of
-   transparent matching attempts to avoid excessive work. *)
-fun mk_prop_pattern_matcher budget0 ctxt (term_pats : term list) (type_pats : typ list) : term -> bool =
+   are skipped, and type matching is ignored. *)
+fun mk_prop_pattern_matcher ctxt (term_pats : term list) (type_pats : typ list) : term -> bool =
   if null term_pats andalso null type_pats then (fn _ => true)
   else
     let val thy = Proof_Context.theory_of ctxt
         val typ_inst = Sign.typ_instance thy
         val ignores = coercion_ignores
-        val has_ignores = not (Strhashtab.is_empty ignores)
-        val term_pat_infos = map (fn pat =>
-          let val pat' = (expand_abs o Envir.eta_contract) pat
-              val names = get_names pat'
-              val names_effective =
-                if not has_ignores then names
-                else filter (fn n => not (Strhashtab.defined ignores n)) names
-          in (pat', names_effective) end) term_pats
+        fun prepare pat (simple, others) =
+          (case simple_matcher ignores pat of
+            SOME matches => (matches :: simple, others)
+          | NONE => (simple, (pat, filter_out (Strhashtab.defined ignores) (get_names pat)) :: others))
+        val (simple, others) =
+          fold_rev (prepare o expand_abs o Envir.eta_contract) term_pats ([], [])
+        fun match_others prop =
+          let val prop_names = get_names prop
+          in forall (fn (pat, names) =>
+               not (null names) andalso subset (op =) (names, prop_names)
+               andalso matches_subterm_relaxed ctxt ignores (pat, prop)) others
+          end
         val type_pat_infos = mk_type_pat_infos type_pats
-        val budget = Unsynchronized.ref budget0
     in fn prop =>
-      let val prop_names = get_names prop
-      in List.all (fn (pat', names_effective) =>
-           subset (op =) (names_effective, prop_names)
-           andalso not (null names_effective)
-           andalso !budget > 0
-           andalso (budget := !budget - 1;
-                    matches_subterm_relaxed ctxt ignores (pat', prop))
-         ) term_pat_infos
-         andalso type_matches_in_term typ_inst type_pat_infos prop
-      end
+         forall (fn matches => matches prop) simple
+         andalso (null others orelse match_others prop)
+         andalso (null type_pats orelse type_matches_in_term typ_inst type_pat_infos prop)
     end
 
 (* Permissive: returns types of *all* schematic Vars in the rule's prop, not
@@ -1335,7 +1345,7 @@ fun make_thm_like_callback cb_name key_of mk_live filter_opt cache_opt
         val (include_pred, include_warnings) = mk_include_filter context theories_include
         val ctxt = Context.cases Proof_Context.init_global I ctx
         val (term_pats, type_pats, warnings) = parse_patterns ctx (term_pat_strs, type_pat_strs)
-        val prop_matches = mk_prop_pattern_matcher 200 ctxt term_pats type_pats
+        val prop_matches = mk_prop_pattern_matcher ctxt term_pats type_pats
         val (target_type_opt, target_type_warnings) = parse_target_type ctx target_type_str
         val target_type_filter = mk_target_type_filter ctx target_type_opt
         val name_filter = mk_name_filter name_contains
@@ -1506,6 +1516,7 @@ fun make_theorem_collection_callback collection_member_thms filter_opt
         val (term_pats, type_pats, pattern_warnings) =
           parse_patterns ctx (term_pat_strs, type_pat_strs)
         val has_real_patterns = not (null term_pats andalso null type_pats)
+        val matches = mk_prop_pattern_matcher ctxt term_pats type_pats
         fun any_member_matches name =
           if not has_real_patterns then true
           else
@@ -1514,16 +1525,7 @@ fun make_theorem_collection_callback collection_member_thms filter_opt
                pay nothing. *)
             (case Strhashtab.lookup (Lazy.force collection_member_thms) name of
                NONE => false  (* no cached members => not shown under patterns *)
-             | SOME thms =>
-                 (* Budget bounds the matcher's expensive subterm matches; sized by the
-                    member count so a true match is never converted to a measured non-
-                    match.  A fresh matcher per bundle keeps the budget from bleeding
-                    across bundles.  `exists` short-circuits on the first matching
-                    member, so the typical cost is well under the budget. *)
-                 let val matches = mk_prop_pattern_matcher
-                                     (Int.max (1, length term_pats) * length thms)
-                                     ctxt term_pats type_pats
-                 in exists (matches o Thm.full_prop_of) thms end)
+             | SOME thms => exists (matches o Thm.full_prop_of) thms)
         (* Any dynamic fact is a theorem collection (a named_theorems or a raw
            add_thms_dynamic collection like derivative_eq_intros); Facts.is_dynamic
            is a cheap, no-content prefilter that identifies all of them.  any_member_matches

@@ -26,7 +26,7 @@ Register Python functions that Isabelle can call:
 from Isabelle_RPC_Host import isabelle_remote_procedure, Connection
 
 @isabelle_remote_procedure("my_function") # the registered procedure name
-def my_function(arg, connection: Connection):
+async def my_function(arg, connection: Connection):
     # arg: data sent from Isabelle
     # connection: can be used for callbacks or logging
     result = ... # Your process
@@ -37,12 +37,12 @@ def my_function(arg, connection: Connection):
 
 ```python
 @isabelle_remote_procedure("heartbeat")
-def _heartbeat_(arg, connection: Connection) -> None:
+async def _heartbeat_(arg, connection: Connection) -> None:
     connection.server.logger.info(f"Heartbeat from {connection.client_addr}")
     return None
 
 @isabelle_remote_procedure("compute_sum")
-def _compute_sum(arg, connection: Connection) -> int:
+async def _compute_sum(arg, connection: Connection) -> int:
     # arg is a list of integers from ML
     return sum(arg)
 ```
@@ -137,16 +137,25 @@ Invoke Isabelle callbacks from Python RPC procedures:
 
 ```python
 @isabelle_remote_procedure("my_rpc")
-def my_rpc(arg, connection: Connection):
+async def my_rpc(arg, connection: Connection):
     # Call back to Isabelle's "my_callback"
-    result = connection.callback("my_callback", "hello")
+    result = await connection.callback("my_callback", "hello")
     # result = 5 (length of "hello")
     return f"Callback returned: {result}"
 ```
 
-**Advanced:** For custom bidirectional protocols, define ML callbacks using `callback'` type directly (bypassing structured schemas) and invoke with `connection.raw_callback(name, action)` where `action` is a function receiving the connection for arbitrary I/O operations.
+To wrap callbacks during a request, set `connection.callback_handler` to an async function of
+`(name, arg)`. Forward with `await connection.raw_callback(name, arg)` to use the same two-phase
+exchange without re-entering the handler. Wrap that call in `asyncio.shield` if the handler may be
+cancelled: an exchange cut off between its two phases leaves Isabelle waiting for the argument, and
+the connection out of step. Set the handler to `None` to stop routing through it.
+The server clears it at the end of the request, before reusing the connection.
 
-The built-in `isabelle_heartbeat` callback (RPC.ML:328) provides a working example. See `contrib/Isabelle_RPC/ai-artifacts/archives/test_callback.py` for complete examples.
+On the ML side, `Remote_Procedure_Calling.observe_callbacks start body` runs `body ()` with a
+thread-local observer. For each local or global callback made by `mk_callback`, `start name`
+returns a function called with `NONE` on success or `SOME exn` on failure, including interrupts.
+Neither observer function may raise. Only the callback function is observed, not decoding or
+encoding. A nested observer temporarily replaces the outer one.
 
 ## Common MessagePack Schemas
 

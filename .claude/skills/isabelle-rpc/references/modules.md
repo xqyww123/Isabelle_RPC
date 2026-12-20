@@ -282,9 +282,9 @@ coercion-transparent (peels constants registered in `coercion_ignores`), bidirec
 subterm. `Context.loaded_theory_hashes` returns the current theory + all ancestors so Python
 can tell which experiences are available.
 
-`mk_prop_pattern_matcher`'s leading `int` is an **expensive-match budget** and is load-bearing:
-the theorems engine passes 200; the bundle gate passes `max(1,|term_pats|) * |members|`. Over
-an unbounded library list, an unbounded budget means a full library search.
+`mk_prop_pattern_matcher ctxt term_pats type_pats` tells whether a proposition matches every
+pattern. Nothing bounds the number of matches: a bound would silently drop true matches from a
+search.
 
 ## `Tools/pretty.ML` — `RPC_Pretty : RPC_PRETTY`
 

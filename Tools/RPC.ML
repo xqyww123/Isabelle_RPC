@@ -42,6 +42,9 @@ type ('a,'b) callback = {
 type callback' = {name: string, action: connection -> int -> unit}
 
 val trim_markup: string -> string
+(*The innermost observer on this thread sees each mk_callback function start
+  and returns its finish function (NONE on success). Neither may raise.*)
+val observe_callbacks: (string -> exn option -> unit) -> (unit -> 'a) -> 'a
 val mk_callback: ('a,'b) callback -> callback'
 val register_global_callback: ('a,'b) callback -> Context.generic -> Context.generic
 val register_global_callback': callback' -> Context.generic -> Context.generic
@@ -459,6 +462,22 @@ fun get_global_callback (name : string) : callback' option =
   Synchronized.change_result global_callbacks_lock (fn () =>
     (Strhashtab.lookup global_callbacks name, ()))
 
+val callback_observer : (string -> exn option -> unit) Thread_Data.var = Thread_Data.var ()
+
+fun observe_callbacks observe body =
+  Thread_Data.setmp callback_observer (SOME observe) body ()
+
+fun run_callback name f x =
+  (case Thread_Data.get callback_observer of
+     NONE => f x
+   | SOME start =>
+       Thread_Attributes.uninterruptible_body (fn run =>
+         let
+           val finish = start name
+           val result = Exn.capture (run f) x
+           val _ = finish (Exn.get_exn result)
+         in Exn.release result end))
+
 (*Reading the argument and applying the function run interruptibly; the reply
   is written uninterruptibly (a blocking write, deferred interrupts included --
   a peer that stops draining the socket holds the thread with no deadline), so
@@ -492,7 +511,7 @@ fun mk_callback ({name, on_interrupt, arg_schema, ret_schema, function, ...} : (
            val (answer, reraise) =
              (case Exn.capture_body (run (fn () =>
                      let val ((_, cb_arg), cin') = read_argument ()
-                      in (cin', Exn.capture_body (fn () => function cb_arg)) end)) of
+                      in (cin', Exn.capture (run_callback name function) cb_arg) end)) of
                 Exn.Exn exn =>
                   (if Exn.is_interrupt exn then interrupted else failed exn, SOME exn)
               | Exn.Res (cin', outcome) =>
