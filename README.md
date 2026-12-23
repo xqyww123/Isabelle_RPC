@@ -188,15 +188,26 @@ encoding. A nested observer temporarily replaces the outer one.
 Since 0.4.0, **whoever launches the host owns its lifetime**:
 
 - **`RPC_Host` unset (default): per-session ephemeral host.** On first use, Isabelle
-  launches a private host on an OS-assigned port as an *attached* child. It dies with
-  that Isabelle process on every exit path (including `kill -9`), guarded by a TCP
-  lifeline and a 300 s startup leak guard. Nothing to configure, nothing to clean up.
+  launches a private host on an OS-assigned port as an *attached* child. Nothing to
+  configure, nothing to clean up:
+  - The host ends after that Isabelle process, whatever ended it (including `kill -9`):
+    as soon as the requests in progress are answered, those of the ended Isabelle being
+    cancelled after 3 s, and at most 30 s later. On Windows it is killed with its Isabelle.
+  - Child processes a procedure started end with the host, unless they were started in a
+    session of their own (`start_new_session=True`).
+  - A host whose Isabelle never connects ends after 300 s.
 - **`RPC_Host` set (e.g. `export RPC_Host=127.0.0.1:9999`): external host, external
   lifecycle.** Isabelle only connects, and errors if nothing is listening — it never
   launches at a configured address. Start the host yourself with the `isabelle-rpc-host`
   console script, `python launcher.py`, or
   `python -c 'import Isabelle_RPC_Host; Isabelle_RPC_Host.fork_and_launch__()' <host:port> <log>`.
   Use this mode whenever several Isabelle processes must share one host.
+  - `RPC_Listen`, read by `isabelle-rpc-host` and `launcher.py`, is the address the host
+    listens on when Isabelle reaches it at another one:
+    `RPC_Listen=0.0.0.0:9999 RPC_Host=127.0.0.1:9999`.
+- **A host inside your own program:** `await server.start()` returns once `Server` accepts
+  connections and tells the real port in `server.port`; `await server.run_server()` serves
+  until cancelled; `await server.listen("host:port")` serves at a further address.
 - **Protocol:** MessagePack over TCP.
 
 **Removed in 0.4.0** (behavior change): the fixed `127.0.0.1:27182` default address,

@@ -4,10 +4,13 @@ import errno
 import msgpack as mp
 import logging
 import sys
+import selectors
+import signal
 import socket
 import os
 import tempfile
 import threading
+import time
 import traceback
 from enum import IntEnum
 from typing import Callable, TypeAlias, Any, Awaitable
@@ -50,9 +53,7 @@ class IsabelleInterrupt(IsabelleError):
     keeps serving afterwards is the callback's `on_interrupt` choice (RPC.ML):
     under Reraise the RPC call unwinds and the connection closes, so nothing
     may call back afterwards (a later callback fails with
-    ConnectionResetError while the reader loop still runs, and never
-    completes once it has seen the close); under Swallow the procedure may
-    go on.
+    ConnectionResetError); under Swallow the procedure may go on.
 
     Being an IsabelleError, it is caught by every `except IsabelleError`
     already written anywhere: a handler that must not treat a cancellation as
@@ -90,6 +91,9 @@ class Connection:
         self.reader = reader
         self.writer = writer
         self.sock: socket.socket = writer.get_extra_info('socket')
+        # `drain` returns once the kernel has everything: an attached host exits after
+        # its last answer, and what asyncio still held would be lost.
+        writer.transport.set_write_buffer_limits(high=0)
         self.client_addr = client_addr
         self.server = server
         self.unpack = mp.Unpacker()  # feed mode: no stream, manually feed bytes
@@ -150,6 +154,13 @@ class Connection:
             self._pending.clear()
             await self._user_channel.put(None)  # sentinel to unblock read()
 
+    def _expect_answer(self, cb_id: int) -> 'asyncio.Future[Any]':
+        """The future that the reader task resolves with callback `cb_id`'s next answer."""
+        if self._reader_task is None or self._reader_task.done():
+            raise ConnectionResetError("peer closed connection")  # nobody would resolve it
+        future = self._pending[cb_id] = asyncio.get_running_loop().create_future()
+        return future
+
     def _stop_reader(self) -> None:
         """Cancel the background reader task."""
         if self._reader_task is not None:
@@ -203,15 +214,14 @@ class Connection:
         Raises:
             IsabelleInterrupt: the callback was interrupted on the Isabelle side.
             IsabelleError: no callback bears the name, or it raised.
+            ConnectionResetError: the connection is closed.
         """
-        loop = asyncio.get_running_loop()
         cb_id = self._next_callback_id
         self._next_callback_id += 1
 
         async with self._write_lock:
             # Phase 1: Send (cb_id, name), wait for lookup confirmation
-            phase1_future: asyncio.Future[Any] = loop.create_future()
-            self._pending[cb_id] = phase1_future
+            phase1_future = self._expect_answer(cb_id)
             self.writer.write(mp.packb((cb_id, name)))  # type: ignore[arg-type]
             await self.writer.drain()
             (phase1_result, phase1_error) = await phase1_future
@@ -220,8 +230,7 @@ class Connection:
                 raise IsabelleError([phase1_error], None)
 
             # Phase 2: Send (cb_id, arg), wait for execution result
-            phase2_future: asyncio.Future[Any] = loop.create_future()
-            self._pending[cb_id] = phase2_future
+            phase2_future = self._expect_answer(cb_id)
             self.writer.write(mp.packb((cb_id, arg)))  # type: ignore[arg-type]
             await self.writer.drain()
 
@@ -295,6 +304,15 @@ def isabelle_remote_procedure(name: str):
         return func
     return decorator
 
+def _end_attached_host() -> None:
+    """Exit, ending first the child processes this host left running: it has left the
+    process group that Isabelle kills, and they with it."""
+    if os.name == "posix":
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)  # this process is in the group too
+        os.killpg(0, signal.SIGTERM)
+    os._exit(0)
+
 class Server:
 
     def __init__(self, addr: str, logger: logging.Logger, debugging: bool = False, *,
@@ -318,7 +336,11 @@ class Server:
         self.attached_token = attached_token
         self.ready_file = ready_file
         self._leak_guard = leak_guard
-        self._lifeline_connection: 'Connection | None' = None
+        # The connections whose request is being answered; the event is set while
+        # there is none.
+        self._answering: set[Connection] = set()
+        self._all_answered = asyncio.Event()
+        self._all_answered.set()
 
     def _disarm_leak_guard(self) -> None:
         t = self._leak_guard
@@ -359,6 +381,8 @@ class Server:
                         await connection.write_error("Invalid RPC request")
                         return
                     connection.request_state = {}
+                    self._answering.add(connection)
+                    self._all_answered.clear()
                     try:
                         func = Remote_Procedures[func_name]
                     except KeyError:
@@ -426,26 +450,59 @@ class Server:
                     # drop the request's state (e.g. enumeration mirrors) on every exit
                     connection.callback_handler = None
                     connection.request_state = {}
+                    self._answering.discard(connection)
+                    if not self._answering:
+                        self._all_answered.set()
         finally:
             connection._stop_reader()
             _connection_var.reset(token)
             connection.close()
-            if connection is self._lifeline_connection:
-                # Redundant safety net behind attached_lifeline's own EOF wait (which
-                # normally runs os._exit first): the lifeline is gone, this host must
-                # not outlive its Isabelle process.
-                self.logger.info("Lifeline connection closed - exiting (teardown path)")
-                os._exit(0)
 
-    async def run_server(self) -> None:
+    def _watch_lifeline(self, lifeline: socket.socket, seconds: float) -> None:
+        """A thread of an attached host: when its Isabelle is gone, let the requests
+        in progress be answered for at most `seconds`, then end the host.  A thread,
+        so that a blocked event loop delays neither the notice nor the end."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(lifeline, selectors.EVENT_READ)
+            while not selector.select():  # Isabelle writes nothing here: readable means gone
+                pass
+        self.logger.info("Lifeline dropped - answering what is in progress")
+        assert self._loop is not None
+        asyncio.run_coroutine_threadsafe(self._end_when_answered(), self._loop)
+        time.sleep(seconds)
+        self.logger.warning(f"Requests still in progress after {seconds:g} s - exiting")
+        _end_attached_host()
+
+    async def _end_when_answered(self) -> None:
+        # Not the listeners closed first: without the host's own, serve_forever and
+        # with it the event loop would end, and cancel what is in progress.
+        await self._all_answered.wait()
+        self.logger.info("Every request answered - exiting")
+        _end_attached_host()
+
+    async def listen(self, address: str) -> asyncio.Server:
+        """Serve at `address`, `host:port`, too; port 0 is the system's choice.  The
+        result's `sockets` tell the real address; its `close()` refuses new
+        connections and leaves open ones alone, and is the caller's to call."""
+        host, port = address.split(':')
+        return await asyncio.start_server(self.handle_client, host, int(port), backlog=8)
+
+    async def start(self) -> None:
+        """Open the server's own address.  On return it accepts connections, and
+        `port` and `addr` tell the real port."""
         if self.running:
             raise RuntimeError(f"Isabelle RPC Host {self.addr} is already running")
-
         self._loop = asyncio.get_running_loop()
-        self._server = await asyncio.start_server(
-            self.handle_client, self.host, self.port,
-            reuse_address=True, backlog=8)
+        self._server = await self.listen(self.addr)
         self.running = True
+        self.port = self._server.sockets[0].getsockname()[1]
+        self.addr = f"{self.host}:{self.port}"
+
+    async def run_server(self) -> None:
+        """Serve until cancelled; `start` first, unless the caller has."""
+        if not self.running:
+            await self.start()
+        assert self._server is not None
 
         if self.ready_file is not None:
             # Attached mode (run_attached__): report the OS-assigned port atomically,
@@ -455,14 +512,11 @@ class Server:
             # rename is atomic; a default tempfile location such as /tmp is routinely a
             # different filesystem, where os.replace raises EXDEV), and its '.tmp'
             # suffix keeps it outside the launcher's RPC_attached_*.info sweep glob.
-            real_port = self._server.sockets[0].getsockname()[1]
-            self.port = real_port
-            self.addr = f"{self.host}:{real_port}"
             tmp = self.ready_file + ".tmp"
             with open(tmp, "w") as f:
-                f.write(f"{real_port} {self.attached_token}")
+                f.write(f"{self.port} {self.attached_token}")
             os.replace(tmp, self.ready_file)
-            self.logger.info(f"Attached host bound on port {real_port}; ready-file written")
+            self.logger.info(f"Attached host bound on port {self.port}; ready-file written")
             # Component imports AFTER bind: they run synchronously on the event-loop
             # thread (1-40 s); ML's connection is held by the TCP backlog meanwhile and
             # its 60 s launch-path handshake timeout covers this window.
@@ -511,37 +565,29 @@ async def _rpc_host_identity_(arg, connection: Connection) -> 'str | None':
 
 @isabelle_remote_procedure("attached_lifeline")
 async def _attached_lifeline_(arg, connection: Connection) -> None:
-    """Claim this attached host's lifeline; park until the peer dies, then exit.
-
-    Protocol (RPC_EPHEMERAL_HOST_PLAN.md §3.2): validate token -> disarm the leak
-    guard -> write ONE success reply ourselves (the claim ack; this coroutine never
-    returns, so handle_client's own reply-after-completion can never happen; the ML
-    side reads exactly this one reply and never reads the socket again) -> await the
-    connection's READER TASK under try/finally os._exit(0).
-
-    Await the task, not connection.read(): the reader task's completion -- by the
-    close sentinel, by ANY uncaught exception (e.g. garbage bytes killing the reader
-    without a sentinel), or by cancellation -- is precisely the event "the ML process
-    can never speak on this socket again".  Verified against the same-chunk
-    request+FIN race and adversarial byte streams (2026-07-22 experiments).
-    """
+    """Claim this attached host's lifeline: the connection whose close tells the host
+    that its Isabelle is gone (`Server._watch_lifeline`).  The reply is the
+    acknowledgement; nothing is sent on the connection after it."""
     server = connection.server
     token = server.attached_token
     if token is None or arg != token:
         raise RuntimeError(
             "attached_lifeline: claim rejected "
             "(not an attached host, or wrong token)")
+    # ISABELLE_RPC_UNWIND_SECONDS exists for the test suite only.
+    seconds = float(os.environ.get("ISABELLE_RPC_UNWIND_SECONDS", "30"))
+    # A duplicate, since the event loop closes its own socket.  Made before the guard is
+    # disarmed: if the peer is gone already it fails, and the guard ends this host.
+    lifeline = connection.sock.dup()
+    threading.Thread(target=server._watch_lifeline, args=(lifeline, seconds),
+                     name="lifeline", daemon=True).start()
     server._disarm_leak_guard()
-    server._lifeline_connection = connection
+    if os.name == "posix":
+        try:
+            os.setsid()  # out of the group that Isabelle kills when it ends
+        except OSError as e:  # the group's leader: launched by an RPC.ML before 0.8.0
+            server.logger.warning(f"This host is killed with its Isabelle, not after it: {e}")
     server.logger.info("Lifeline claimed")
-    await connection.write(None)  # the claim ack
-    t = connection._reader_task
-    try:
-        if t is not None:
-            await t
-    finally:
-        server.logger.info("Lifeline dropped - exiting")
-        os._exit(0)
 
 
 @isabelle_remote_procedure("load_pymodule")
@@ -688,10 +734,10 @@ def launch_server_(addr: str, logger: logging.Logger, debugging: bool = False) -
         asyncio.run(server.run_server())
 
 def run_attached__() -> None:
-    """Foreground, attached RPC host: no fork, no setsid, no detach.
+    """Foreground, attached RPC host: no fork, no detach.
 
     Entry point for Isabelle's ephemeral per-session launch
-    (RPC_EPHEMERAL_HOST_PLAN.md; the ML side execs
+    (RPC_EPHEMERAL_HOST_PLAN.md; the ML side runs
     ``python -c "import Isabelle_RPC_Host; Isabelle_RPC_Host.run_attached__()"``).
     argv: <host:port -- port may be 0> <log_file> <ready_file> <token>
 

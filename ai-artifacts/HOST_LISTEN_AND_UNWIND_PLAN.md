@@ -1,8 +1,8 @@
 # The RPC host: where it listens, and how an attached one ends
 
-Status: revision 2, 2026-12-23. Reviewed (Workflow `wf_8c03b995-b73`): it
-is accepted with the fixes written in here. Not implemented; every
-mechanism below was tried on a scratch copy of the package (§5).
+Status: revision 2, 2026-12-23. Reviewed (Workflow `wf_8c03b995-b73`), and
+implemented the same day; the release 0.8.0 (§4) is still to come. Windows
+is tried by a dry run of release-conda.yml before it.
 
 TAT's cluster needs three things of this library. Its design is in
 contrib/Theory-Agent-over-Trees/ai-artifacts: TAT_STARTUP_PLAN.md §3.4, §9
@@ -210,4 +210,12 @@ then releases a request of another connection; the group killed as
 - The nine cases of test_attached_host.py pass on the changed copy.
 - §1's cases pass: port 0, a second listener on the routed address, its
   `close`, a port in use.
-- Not tried: a real Isabelle, macOS, Windows.
+- An answer of 80 kB to a peer that reads late, at a network's segment
+  size, was cut at 46 kB by the exit until `drain` waited for asyncio's
+  whole buffer (`set_write_buffer_limits(high=0)` on every connection).
+- In a real Isabelle2026 (Isa-REPL on HOL, everything above loaded from
+  source), a request in progress that needs 4 s to clean up: with the ML
+  process killed by SIGKILL the host lived on for 7.8 s, with the JVM ended
+  by SIGTERM for 8.1 s. The clean-up was done each time, and no process was
+  left.
+- Not tried: macOS, Windows.

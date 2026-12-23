@@ -98,7 +98,7 @@ exception Remote_Calling_Failure of {func_name: string option, message: string}
                      configured address (v2's fixed-addr auto-launch is abolished, and
                      AUTO_START_RPC_SERVER with it -- the variable is ignored).
    RPC_Host unset -> Ephemeral: a per-ML-process attached host on an OS-assigned port,
-                     lifetime-bound to this process (JVM reap + TCP lifeline + leak
+                     which ends at most 30 s after this process (TCP lifeline, leak
                      guard).  The old 127.0.0.1:27182 default is gone. *)
 datatype addr_mode = Fixed of string * string | Ephemeral
 
@@ -751,7 +751,8 @@ fun do_launch_attached () : connection =
       , "    kill -0 \"$p\" 2>/dev/null || rm -f \"$f\"\n"
       , "  done ;;\n"
       , "esac\n"
-      , "exec ", Bash.string (Lazy.force python_cmd)
+        (*no exec: the host leaves this process group, which its leader could not*)
+      , Bash.string (Lazy.force python_cmd)
       , " -c \"import Isabelle_RPC_Host\nIsabelle_RPC_Host.run_attached__()\" "
       , Bash.string "127.0.0.1:0", " "
       , Bash.string (File.platform_path log_path), " "

@@ -7,14 +7,23 @@ import sys
 import Isabelle_RPC_Host
 
 
+def listen_address() -> str:
+    """The address given as the argument, else RPC_Listen, else RPC_Host."""
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    dialled = os.environ.get('RPC_Host')
+    listen = os.environ.get('RPC_Listen')
+    if listen and not dialled:
+        sys.exit("RPC_Listen is set but RPC_Host is not: set RPC_Host to the address "
+                 "at which Isabelle reaches this host.")
+    return listen or dialled or '127.0.0.1:27182'
+
+
 def main():
     # No logging.basicConfig here: mk_logger_ below configures the root logger
     # itself (with force=True).  Doing it here as well only ever added a second
     # stderr handler that doubled every line.
-    if len(sys.argv) > 1:
-        addr = sys.argv[1]
-    else:
-        addr = os.environ.get('RPC_Host', '127.0.0.1:27182')
+    addr = listen_address()
 
     # Check for log file argument
     log_file = None

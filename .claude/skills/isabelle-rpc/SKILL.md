@@ -24,8 +24,8 @@ In the `ROOT`, `Isabelle_RPC` is the parent session or is listed under `sessions
 ## Starting the host
 
 - **`RPC_Host` unset (default)**: on the first `call_command`, ML launches a private
-  **ephemeral host**. It dies with this Isabelle process; a new Isabelle process always
-  gets a new host running the current code.
+  **ephemeral host**. It ends at most 30 s after this Isabelle process; a new Isabelle
+  process always gets a new host running the current code.
 - **`RPC_Host` set** (e.g. `export RPC_Host=127.0.0.1:9999`): ML just connects, and
   **errors if nothing is listening**. Launch the host yourself, with `host:port` and a log
   path as arguments: `isabelle-rpc-host` or `python launcher.py` in the repository root
