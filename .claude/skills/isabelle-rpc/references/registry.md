@@ -1,102 +1,117 @@
-# Registry: every built-in procedure and callback
+# Registry: the built-in procedures and callbacks
 
 Two vocabularies, opposite directions:
 
-- **Procedure** — lives in Python, called by ML via `call_command`. Declared with
-  `@isabelle_remote_procedure("name")`.
+- **Procedure** — lives in Python, called by ML via `call_command`.
 - **Callback** — lives in ML, called by Python via `await connection.callback("name", arg)`.
-  Either *global* (registered once at ML load time) or *per-command* (passed in the command's
-  `callback` list).
 
 ## Python procedures (ML calls these)
 
-| Name | Defined at | Arg → Ret |
-| --- | --- | --- |
-| `heartbeat` | `rpc.py:371` | `unit → unit`. Pool health check. |
-| `load_pymodule` | `rpc.py:378` | `string list → (string * string option) list`. Import modules; `SOME err` per failure. |
-| `call_heartbeat_callback` | `rpc.py:404` | `unit → string`. Demo: calls back into ML `isabelle_heartbeat`. |
-| `generate_uuids` | `rpc.py:429` | `int → bytes list` (16-byte each). |
-| `run_python` | `run_python.py:22` | `string → string option`. Unsandboxed `exec`. |
-| `Theory_Hash.store` | `theory_hash.py:64` | `(hash * string) list → unit`. Persists to LMDB. |
-| `position.offset_to_line_column` | `position.py:537` | `(file, symbol_offset) → (line, ascii_column)` |
-| `position.line_column_to_offset` | `position.py:548` | `(file, line, column) → symbol_offset` |
+| Name | Arg → Ret |
+| --- | --- |
+| `run_python` | `string → string option`. Unsandboxed `exec` in the host process. The source may use `await` and `return`; `connection` is the only injected name. In ML: `Run_Python.run source`, or `Run_Python.run_with callbacks source` if the source needs per-command callbacks. |
+| `position.offset_to_line_column` | `(file, symbol_offset) → (line, column)` |
+| `position.line_column_to_offset` | `(file, line, column) → symbol_offset` |
+| `generate_uuids` | `int → bytes list`: that many random 16-byte identifiers. In ML: `UUID.generate n`. |
+| `Theory_Hash.store` | `(bytes, string) list → unit`: records theory hashes with their long names, so that a hash can be named without this Isabelle process. In ML: `Theory_Hash_Store.store_theory_hash thy`, for a theory and all its ancestors. |
 
-ML-side wrappers: `Remote_Procedure_Calling.heartbeat_cmd` / `.load_cmd` / `.call_heartbeat_callback_cmd`,
-`UUID.generate_cmd`, `Run_Python.run` / `.run_with`, `Theory_Hash_Store.store_theory_hash`.
+The host's own procedures (`heartbeat`, `rpc_host_identity`, `attached_lifeline`, and `load_pymodule` behind
+`Remote_Procedure_Calling.load`) and the demonstration `call_heartbeat_callback` are left out.
 
-`run_python` wraps the source in `async def __aexec__(connection): …` and awaits it, so the
-source may use `await` and `return`. `connection` is the only injected name. It passes
-`callback = []`, so per-command callbacks (notably `Config.lookup`) are unavailable inside it.
+In the two `position` procedures everything counts from 1: `symbol_offset` in Isabelle symbols
+from the start of the file, `column` in characters of the source, where `\<forall>` counts as 9
+characters (and as one symbol).
 
 ## Global ML callbacks (always available)
 
-Registered via `Theory.setup (Context.theory_map (register_global_callback …))`.
+The demonstration callback `isabelle_heartbeat` is left out.
 
-| Name | Defined at | Arg → Ret |
-| --- | --- | --- |
-| `isabelle_heartbeat` | `RPC.ML:422` | `unit → string` |
-| `position.symbol_explode` | `RPC.ML:430` | `string → string list`. Isabelle symbol split. |
-| `log` | `tracing.ML:24` | `(int, string) → unit`. Level `0=TRACING 1=WARNING 2=WRITELN`. |
-| `dialogue` | `dialogue.ML:10` | `(string, string list) → string`. Blocks on a PIDE click. |
-| `Theory_Hash.theory_name_of` | `theory_hash.ML:51` | `bytes → string option`. Reverse hash lookup; `None` if not hashed in this runtime. |
-| `Theory_Hash.process_serial_of` | `theory_hash.ML:68` | `bytes → (string * int) option`. The (process id, theory serial) behind a hash. |
-
-The `log` level encoding is duplicated in `Connection.LogType` (`rpc.py:183-187`) and must
-stay `0/1/2`; `Isabelle_Log.unpack_log_type` raises `Unpack` on anything else.
+| Name | Arg → Ret |
+| --- | --- |
+| `log` | `(int, string) → unit`. Level `0=TRACING 1=WARNING 2=WRITELN`. |
+| `dialogue` | `(string, string list) → string option`. |
+| `position.symbol_explode` | `string → string list`: the text split into Isabelle symbols. |
+| `Theory_Hash.theory_name_of` | `bytes → string option`. The long name of the theory with this 16-byte hash; `None` if not hashed in this Isabelle process. In Python: `Isabelle_RPC_Host.theory_hash.theory_name_of(connection, h)`. |
+| `Theory_Hash.process_serial_of` | `bytes → (string * int) option`. The `(Theory_Hash.process_id (), theory serial)` behind a theory hash. |
 
 ## Per-command ML callbacks (you must pass them in `callback = [...]`)
 
-Constructed by `make_*_callback` functions. None of them self-register.
+Constructed by `make_*_callback` functions, each returning a `callback'` to put in the list as
+it is. None of them self-register. Every constructor takes a `context_unpacker` as its last
+argument (below); `ctxt` is what it reads. The signatures are in `CONTEXT_CALLBACKS`,
+`UNIVERSAL_KEY` and `CONFIG`.
 
-| Name | Constructor |
-| --- | --- |
-| `Config.lookup` | `Config.make_config_lookup_callback : context_unpacker -> callback'` |
-| `universal_key_of` | `Universal_Key.make_universal_key_callback[']` |
-| `key_of_theorems` | `Universal_Key.make_key_of_theorems_callback'` |
-| `Context.constants` | `Context_Callbacks.make_constants_callback` |
-| `Context.theorems` | `Context_Callbacks.make_theorems_callback` |
-| `Context.types` / `.classes` / `.locales` / `.methods` | `make_types_callback` etc. |
-| `Context.theorem_collection` | `make_theorem_collection_callback` |
-| `Context.introduction_rules` / `.elimination_rules` / `.induction_rules` / `.case_split_rules` | `make_*_rules_callback` |
-| `Context.the_theory_long_name` | `make_theory_long_name_callback` |
-| `Context.theory_long_name_and_path` | `make_theory_long_name_and_path_callback` |
-| `Context.entries_of_names` | `Context_Callbacks.make_entries_of_names_callback` |
-| `Context.loaded_theory_hashes` | `make_loaded_theory_hashes_callback` |
-| `Experience.constituents` | `make_experience_constituents_callback` |
-| `Context.experiences` | `make_experiences_callback` |
-
-They are wired up in [`semantic_store.ML`](https://github.com/xqyww123/Premise_Embedding/blob/master/Tools/semantic_store.ML)
-(`make_entity_callbacks`; `interpret_file_callbacks` carries `Context.theory_long_name_and_path`;
-since Semantic_Embedding's Isabelle2026 port it resolves definitions through its own
-`Semantic_Store.declaring_commands`, not `Context.entries_of_names`) and [`agent_server.ML`](https://github.com/xqyww123/Isa-Mini/blob/main/Agent/agent_server.ML).
-**Nothing in `Isabelle_RPC` itself registers them** — without that layer the names do not
-exist on the wire.
+| Name | Constructor | Python function, or the argument → result of `connection.callback(name, …)` |
+| --- | --- | --- |
+| `Config.lookup` | `Config.make_config_lookup_callback` | `connection.config_lookup(name, ctxt)` |
+| `universal_key_of` | `Universal_Key.make_universal_key_callback[']` | `universal_key_of`, `universal_key_and_name_of` (below) |
+| `key_of_theorems` | `Universal_Key.make_key_of_theorems_callback'` | `key_of_theorems` (below) |
+| `Context.constants` / `.theorems` / `.types` / `.classes` / `.locales` / `.methods` / `.theorem_collection` / `.introduction_rules` / `.elimination_rules` / `.induction_rules` / `.case_split_rules` | `Context_Callbacks.make_constants_callback` etc. | `entities_of` (below) |
+| `Context.entries_of_names` | `Context_Callbacks.make_entries_of_names_callback` | `(ctxt, [(kind, name)])` → for each item `(key, name, pos, is_local)`, or `None` if the name does not resolve or an error occurs. `name` is the full name; for a theorem or rule, with its index when the fact has several theorems. `IsabellePosition.from_def_pos(pos)` reads `pos`; it gives `None` for an unknown position. |
+| `Context.the_theory_long_name` | `Context_Callbacks.make_theory_long_name_callback` | `ctxt → str` |
+| `Context.theory_long_name_and_path` | `Context_Callbacks.make_theory_long_name_and_path_callback` | `(ctxt, theory_name) → (long_name, path)` |
+| `Context.loaded_theory_hashes` | `Context_Callbacks.make_loaded_theory_hashes_callback` | `ctxt → list[bytes]`: the hashes of the context's theory and all its ancestors |
+| `Experience.constituents` | `Context_Callbacks.make_experience_constituents_callback` | `(ctxt, patterns) → ([(theory_long_name, theory_hash)], messages)`: the theories that define the constants, types and classes of the term patterns, without those that another of them imports. One message for each unreadable pattern; with any message the list is empty. |
+| `Context.experiences` | `Context_Callbacks.make_experiences_callback` | `(ctxt, (query_patterns, [(key, patterns)])) → [(key, hit_rate)]`, only those with a positive rate |
 
 ### `context_unpacker`
 
 `type context_unpacker = Context.generic MessagePackBinIO.Unpack.unpacker`
 
-Every `Context.*` callback takes its context off the wire through one of these:
+- `Context_Callbacks.static_context_unpacker context` — reads `None`, yields that fixed context.
+- The AoA agent supplies an unpacker that reads a state id and yields the context of that proof
+  state, or the initial context for `None`.
 
-- `static_context_unpacker ctx` — reads a msgpack nil, yields a fixed context. Use when the
-  context is pinned at server setup.
-- The AoA agent supplies an unpacker that reads a state-id string and resolves the live proof
-  state.
+## `Config.lookup`
 
-## `Config.lookup` in detail
+It reads config options (`Config.T`) that ML registered for it, not system options:
 
 ```sml
-val _ = Config.register_rpc_option "Semantic_Embedding.embedding_model" cfg   (* ML *)
+val _ = Config.register_rpc_option "Semantic_Embedding.embedding_model"
+          (Config.string_value embedding_model)   (* ML; also bool_value, int_value, real_value *)
 ```
 
 ```python
 model = await connection.config_lookup("Semantic_Embedding.embedding_model")
 ```
 
-Arg is `(ctxt, name)` — `ctxt` defaults to `None`, which ML resolves via
-`Context.cases Proof_Context.init_global I`. An unregistered name is an ML `error` and
-surfaces as `IsabelleError`. `register_rpc_option` is last-write-wins.
+An unregistered name surfaces as `IsabelleError`.
 
-`Connection.semantic_vector_store` (monkey-patched by `Isabelle_Semantic_Embedding.semantics`,
-outside this repo) is built on `config_lookup` and therefore inherits the per-command
-requirement.
+## Enumerating entities
+
+```python
+from Isabelle_RPC_Host import EntityKind
+from Isabelle_RPC_Host.context import entities_of
+
+entries, warnings = await entities_of(connection, [EntityKind.CONSTANT], name_contains=["gcd"])
+# entries: list of (key, full_name, is_local)
+```
+
+The docstrings in `Isabelle_RPC_Host/context.py` explain the filters. The command must carry the
+callback of every kind asked for; `Semantic_Store.make_entity_callbacks`
+([`semantic_store.ML`](https://github.com/xqyww123/Isabelle_Semantic_Embedding/blob/master/Tools/semantic_store.ML))
+builds all eleven.
+
+- **Build the callbacks once per `call_command`.** Each keeps a numbering of the entries it has
+  sent, meant for one call.
+- **Read `warnings`.** An unreadable pattern or `target_type` is dropped with a warning, and the
+  entries are then not filtered by it.
+- When a query asks for `THEOREM` **and** a rule kind, an entity returned as a rule is not
+  returned as a `THEOREM` too.
+
+## Universal keys
+
+A universal key is `bytes` that identify an Isabelle entity **across sessions**. In ML
+`Universal_Key.key_of NONE context (Universal_Key.Constant name)` makes one, and
+`Universal_Key.pack_universal_key` / `unpack_universal_key` are its schemas. In Python
+`destruct_key(key)` gives its theory, kind and name. The layout is in the header of
+`Tools/Universal_Key.ML`.
+
+- Every `kind` on the wire is an `EntityKind` value. `EXPERIENCE` exists **only on the Python
+  side**; ML rejects it. Of the callbacks only `universal_key_of` takes `THEORY`.
+- **A theorem or rule key's 16-byte prefix is NOT a theory hash**: do not pass it to
+  `Theory_Hash.theory_name_of`. It combines the hashes of the theories that define the
+  constants, types and classes of the proposition.
+- `universal_key_of`, `universal_key_and_name_of` and `key_of_theorems`
+  (`Isabelle_RPC_Host.universal_key`) raise `UndefinedEntity` when the name is undefined; other ML
+  errors surface as `IsabelleError`.

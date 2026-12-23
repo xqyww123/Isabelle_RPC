@@ -4,17 +4,13 @@ Isabelle_RPC lets Isabelle/ML call Python functions via RPC. Communication flows
 
 ## Quick Start
 
-1. Start the Python RPC server:
-```bash
-python Isabelle_RPC/launcher.py
-```
-
-2. In your theory file:
+1. In your theory file:
 ```isabelle
-imports Remote_Procedure_Calling
+imports Isabelle_RPC.Remote_Procedure_Calling
 ```
 
-3. Call Python procedures from ML code
+2. Call Python procedures from ML code. The first call starts a host by itself (see
+   Server Configuration).
 
 ## Writing RPC Procedures (Python Side)
 
@@ -58,7 +54,7 @@ type ('a,'b) command = {
   name : string,                           (* registered procedure name *)
   arg_schema : 'a MessagePackBinIO.Pack.packer,     (* argument schema *)
   ret_schema : 'b MessagePackBinIO.Unpack.unpacker, (* return-value schema *)
-  callback : (connection -> unit) option,  (* optional callback during call *)
+  callback : callback' list,               (* callbacks of this command; [] for none *)
   timeout : Time.time option               (* optional timeout *)
 }
 ```
@@ -68,19 +64,19 @@ Examples:
 ```sml
 open MessagePackBinIO.Pack MessagePackBinIO.Unpack
 
-val heartbeat_cmd = {
+val heartbeat_cmd : (unit, unit) Remote_Procedure_Calling.command = {
   name = "heartbeat",
   arg_schema = packUnit,
   ret_schema = unpackUnit,
-  callback = NONE,
+  callback = [],
   timeout = SOME (Time.fromSeconds 10)
 }
 
-val compute_sum_cmd = {
+val compute_sum_cmd : (int list, int) Remote_Procedure_Calling.command = {
   name = "compute_sum",              (* Must match @isabelle_remote_procedure("compute_sum") *)
   arg_schema = packList packInt,     (* Send list of integers *)
   ret_schema = unpackInt,            (* Receive integer result *)
-  callback = NONE,
+  callback = [],
   timeout = SOME (Time.fromSeconds 30)
 }
 ```
@@ -168,9 +164,9 @@ encoding. A nested observer temporarily replaces the outer one.
 - `packList schema` - list
 - `packPair (s1, s2)` - 2-tuple
 - `packTuple3 (s1, s2, s3)` - 3-tuple
-- `packTuple3`, `packTuple4`, `packTuple5` - up to 8-tuple
+- `packTuple4` … `packTuple12` - up to 12-tuple
 - `packOption schema` - option/Optional
-- `packPairList (s1, s2)` - list of pairs (dict items)
+- `packPairList (s1, s2)` - a map (Python `dict`); its keys must be strings or bytes
 
 ### Unpacking (Python → ML)
 - `unpackUnit` - unit/None
@@ -181,9 +177,9 @@ encoding. A nested observer temporarily replaces the outer one.
 - `unpackList schema` - list
 - `unpackPair (s1, s2)` - 2-tuple
 - `unpackTuple3 (s1, s2, s3)` - 3-tuple
-- `unpackTuple4`, `unpackTuple5` - up to 6-tuple
+- `unpackTuple4` … `unpackTuple12` - up to 12-tuple
 - `unpackOption schema` - option/Optional
-- `unpackPairList (s1, s2)` - list of pairs (dict items)
+- `unpackPairList (s1, s2)` - a map (Python `dict`)
 
 **Schema reference:** `Performant_Isabelle_ML/contrib/mlmsgpack/mlmsgpack.sml` (relocated from Isabelle_RPC; loaded by the Performant_Isabelle_ML base session)
 
@@ -211,17 +207,34 @@ externally. Old wheels (< 0.4.0) lack the `run_attached__` entry point and fail 
 with an actionable message. Ephemeral host logs land in
 `$ISABELLE_HOME_USER/log/RPC_attached_<token>.log`.
 
-## Key Files Reference
+## Modules
 
-**Entry points:**
-- `Remote_Procedure_Calling.thy` - Main theory file
-- `launcher.py` - Server startup script
+Calls and callbacks are explained in the SKILL [`isabelle-rpc`](.claude/skills/isabelle-rpc/SKILL.md).
 
-**Python server:**
-- `Isabelle_RPC_Host/__init__.py` - Server implementation and procedure registration
-
-**ML client:**
-- `Tools/RPC.ML` - Client implementation (signature `REMOTE_PROCEDURE_CALLING`)
+| Module | File | What it is for |
+| --- | --- | --- |
+| `Remote_Procedure_Calling` (theory) | [`Remote_Procedure_Calling.thy`](Remote_Procedure_Calling.thy) | the theory to import; loads the `Tools/*.ML` modules below, except `Tools/list_theory_hash_app.ML` |
+| `Remote_Procedure_Calling` | [`Tools/RPC.ML`](Tools/RPC.ML) | commands, callbacks, connections, and launching the host, in ML |
+| `rpc` | [`Isabelle_RPC_Host/rpc.py`](Isabelle_RPC_Host/rpc.py) | the host: server, `Connection`, registration of procedures |
+| `launcher` | [`Isabelle_RPC_Host/launcher.py`](Isabelle_RPC_Host/launcher.py), [`launcher.py`](launcher.py) | the command `isabelle-rpc-host`, and the same from the repository root |
+| `Context_Callbacks`, `context` | [`Tools/context.ML`](Tools/context.ML), [`Isabelle_RPC_Host/context.py`](Isabelle_RPC_Host/context.py) | enumerate and resolve the entities of a context |
+| `Entity_Catalog` | [`Tools/entity_catalog.ML`](Tools/entity_catalog.ML) | encodes the replies of the entity enumeration |
+| `Universal_Key`, `universal_key` | [`Tools/Universal_Key.ML`](Tools/Universal_Key.ML), [`Isabelle_RPC_Host/universal_key.py`](Isabelle_RPC_Host/universal_key.py) | keys that identify entities across sessions |
+| `Theory_Hash_Store`, `theory_hash` | [`Tools/theory_hash.ML`](Tools/theory_hash.ML), [`Isabelle_RPC_Host/theory_hash.py`](Isabelle_RPC_Host/theory_hash.py) | record which theory a theory hash belongs to |
+| `Config` | [`Tools/config.ML`](Tools/config.ML) | lets Python look up config options (`Config.T`) registered with `Config.register_rpc_option` |
+| `Run_Python`, `run_python` | [`Tools/run_python.ML`](Tools/run_python.ML), [`Isabelle_RPC_Host/run_python.py`](Isabelle_RPC_Host/run_python.py) | run Python source from ML |
+| `Isabelle_Log` | [`Tools/tracing.ML`](Tools/tracing.ML) | prints Python's messages in Isabelle's output |
+| `Dialogue`, `dialogue` | [`Tools/dialogue.ML`](Tools/dialogue.ML), [`Isabelle_RPC_Host/dialogue.py`](Isabelle_RPC_Host/dialogue.py) | ask the user a question in Isabelle's output |
+| `Frontend_Identity` | [`src/scala/frontend_identity.scala`](src/scala/frontend_identity.scala) | tells which frontend is attached to Isabelle/ML |
+| `PIDE_Loader` | [`Tools/pide_loader.ML`](Tools/pide_loader.ML), [`src/scala/pide_loader.scala`](src/scala/pide_loader.scala) | loads theories through the PIDE document and looks them up by name; inside an `isabelle REPL` process `Build.get_theory` sees only heap theories, `PIDE_Loader.get_theory` also sees the theories loaded through it |
+| `RPC_Pretty` | [`Tools/pretty.ML`](Tools/pretty.ML) | prints and serializes terms, types and theorems |
+| `Inner_Syntax_Error` | [`Tools/inner_syntax_error.ML`](Tools/inner_syntax_error.ML) | marks the failing spot in an inner-syntax parse error |
+| `UUID` | [`Tools/UUID.ML`](Tools/UUID.ML) | random 16-byte identifiers |
+| `position` | [`Isabelle_RPC_Host/position.py`](Isabelle_RPC_Host/position.py) | converts between Isabelle symbol offsets and line/column |
+| `unicode` | [`Isabelle_RPC_Host/unicode.py`](Isabelle_RPC_Host/unicode.py) | converts between Isabelle's ASCII notation and Unicode |
+| `tokens` | [`Isabelle_RPC_Host/tokens.py`](Isabelle_RPC_Host/tokens.py) | finds the occurrences of a symbol on a source line |
+| `paths` | [`Isabelle_RPC_Host/paths.py`](Isabelle_RPC_Host/paths.py) | Isabelle settings paths in the platform's form, and the directory of the semantic databases |
+| `List_Theory_Hash_App` | [`List_Theory_Hash_App.thy`](List_Theory_Hash_App.thy), [`Tools/list_theory_hash_app.ML`](Tools/list_theory_hash_app.ML), [`list_theory_hash.py`](list_theory_hash.py) | prints the hashes of a theory and all its ancestors, through Isa-REPL |
 
 ## Relationship with Other Projects
 
