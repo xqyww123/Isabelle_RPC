@@ -52,7 +52,10 @@ argument (below); `ctxt` is what it reads. The signatures are in `CONTEXT_CALLBA
 | `Context.theory_long_name_and_path` | `Context_Callbacks.make_theory_long_name_and_path_callback` | `(ctxt, theory_name) → (long_name, path)` |
 | `Context.loaded_theory_hashes` | `Context_Callbacks.make_loaded_theory_hashes_callback` | `ctxt → list[bytes]`: the hashes of the context's theory and all its ancestors |
 | `Experience.constituents` | `Context_Callbacks.make_experience_constituents_callback` | `(ctxt, patterns) → ([(theory_long_name, theory_hash)], messages)`: the theories that define the constants, types and classes of the term patterns, without those that another of them imports. One message for each unreadable pattern; with any message the list is empty. |
-| `Context.experiences` | `Context_Callbacks.make_experiences_callback` | `(ctxt, (query_patterns, [(key, patterns)])) → [(key, hit_rate)]`, only those with a positive rate |
+| `Context.experiences` | `Context_Callbacks.make_experiences_callback` | `(ctxt, (query_patterns, [(key, patterns)])) → [(key, hit_rate)]`, only those with a positive rate; a key declared in the context is scored by its terms there |
+| `Experience.declared_digest` | `Context_Callbacks.make_declared_digest_callback` | `(ctxt, category) → bytes`: 16 bytes over the keys of the context's declared experiences of `category` (`"proof"` or `"formalization"`); empty if none |
+| `Experience.declared_keys` | `Context_Callbacks.make_declared_keys_callback` | `(ctxt, category) → (digest, [key])`: that digest and the keys, ascending |
+| `Experience.declared_records` | `Context_Callbacks.make_declared_records_callback` | `(ctxt, [key]) → [(key, name, when_to_use, experience, patterns, (theory_long_name, theory_hash))]` for the keys declared in the context, texts as declared. Stores the hashes of those theories and their ancestors first (`Theory_Hash.store`). |
 
 ### `context_unpacker`
 
@@ -107,8 +110,9 @@ A universal key is `bytes` that identify an Isabelle entity **across sessions**.
 `destruct_key(key)` gives its theory, kind and name. The layout is in the header of
 `Tools/Universal_Key.ML`.
 
-- Every `kind` on the wire is an `EntityKind` value. `EXPERIENCE` exists **only on the Python
-  side**; ML rejects it. Of the callbacks only `universal_key_of` takes `THEORY`.
+- Every `kind` on the wire is an `EntityKind` value. ML rejects `EXPERIENCE` as a kind but makes
+  the keys of declared experiences (`Experience.declared_keys`). Of the callbacks only
+  `universal_key_of` takes `THEORY`.
 - **A theorem or rule key's 16-byte prefix is NOT a theory hash**: do not pass it to
   `Theory_Hash.theory_name_of`. It combines the hashes of the theories that define the
   constants, types and classes of the proposition.

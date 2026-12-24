@@ -230,6 +230,7 @@ Calls and callbacks are explained in the SKILL [`isabelle-rpc`](.claude/skills/i
 | `launcher` | [`Isabelle_RPC_Host/launcher.py`](Isabelle_RPC_Host/launcher.py), [`launcher.py`](launcher.py) | the command `isabelle-rpc-host`, and the same from the repository root |
 | `Context_Callbacks`, `context` | [`Tools/context.ML`](Tools/context.ML), [`Isabelle_RPC_Host/context.py`](Isabelle_RPC_Host/context.py) | enumerate and resolve the entities of a context |
 | `Entity_Catalog` | [`Tools/entity_catalog.ML`](Tools/entity_catalog.ML) | encodes the replies of the entity enumeration |
+| `Experience` | [`Tools/experience.ML`](Tools/experience.ML) | the attributes `formalization_experience` and `proof_experience`, and the theory data that keeps the experiences they declare |
 | `Universal_Key`, `universal_key` | [`Tools/Universal_Key.ML`](Tools/Universal_Key.ML), [`Isabelle_RPC_Host/universal_key.py`](Isabelle_RPC_Host/universal_key.py) | keys that identify entities across sessions |
 | `Theory_Hash_Store`, `theory_hash` | [`Tools/theory_hash.ML`](Tools/theory_hash.ML), [`Isabelle_RPC_Host/theory_hash.py`](Isabelle_RPC_Host/theory_hash.py) | record which theory a theory hash belongs to |
 | `Config` | [`Tools/config.ML`](Tools/config.ML) | lets Python look up config options (`Config.T`) registered with `Config.register_rpc_option` |

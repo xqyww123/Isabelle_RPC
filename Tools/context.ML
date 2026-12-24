@@ -163,10 +163,24 @@ signature CONTEXT_CALLBACKS = sig
   (* Experience memory: (query patterns, [(uk, experience patterns)]) ->
      [(uk, hit_rate)] for experiences with a positive relaxed bidirectional
      subterm hit rate.  See experience_hit_rates. *)
+  val experience_hit_rates : Context.generic -> string list ->
+        (Universal_Key.universal_key * string list) list ->
+        (Universal_Key.universal_key * real) list
   val make_experiences_callback : context_unpacker -> Remote_Procedure_Calling.callback'
   (* Experience memory: 16-byte hashes of the current theory + all ancestors
      (loaded theories), for Python-side availability. See loaded_theory_hashes. *)
   val make_loaded_theory_hashes_callback : context_unpacker -> Remote_Procedure_Calling.callback'
+  (* Declared experiences (experience.ML; DECLARED_EXPERIENCE_PLAN.md §6.2 in
+     Semantic_Embedding):
+       Experience.declared_digest  (ctxt, category) -> Experience.declared_digest
+       Experience.declared_keys    (ctxt, category) -> (that digest, the keys)
+       Experience.declared_records (ctxt, keys) ->
+         [(uk, name, when_to_use, experience, distinct pattern texts,
+           (recorded theory, its hash))]
+     The last stores the theory hashes of the recorded theories first. *)
+  val make_declared_digest_callback : context_unpacker -> Remote_Procedure_Calling.callback'
+  val make_declared_keys_callback : context_unpacker -> Remote_Procedure_Calling.callback'
+  val make_declared_records_callback : context_unpacker -> Remote_Procedure_Calling.callback'
   (* Rule callbacks share the theorems engine (make_thm_like_callback).  Per-kind
      wrapper differences collapse to: the live sources + key_of.  Arguments:
        extract_net : the classical/Induct net (Source-1), a flat thm list.  Supplied
@@ -1239,7 +1253,10 @@ fun make_experience_constituents_callback (ctxt_unpack : context_unpacker)
    gate is applied Python-side; the hit_rate>0 gate lives here).  With no query
    patterns the caller disables the boost entirely, so we return [] (no gate,
    pure semantic ranking).  Availability + candidate selection is Python-driven;
-   here ML only parses + scores the (uk, patterns) it is handed. *)
+   here ML only parses + scores the (uk, patterns) it is handed.  The patterns
+   of a key declared in the context are its terms there (experience.ML), not
+   the texts read again: a declaration in a locale is matched after an
+   interpretation. *)
 fun experience_hit_rates context (query_pat_strs : string list)
       (experiences : (Universal_Key.universal_key * string list) list)
       : (Universal_Key.universal_key * real) list =
@@ -1250,17 +1267,27 @@ fun experience_hit_rates context (query_pat_strs : string list)
     fun hit (q, e) =
       hit_relaxed {unify = true, subterm = true} ctxt coercion_ignores (q, e) orelse
       hit_relaxed {unify = true, subterm = true} ctxt coercion_ignores (e, q)
-    fun rate exp_pat_strs =
-      let val (exp_pats, _, _) = parse_patterns context (exp_pat_strs, [])
-          val hits = length (filter (fn q => exists (fn e => hit (q, e)) exp_pats) query_pats)
-      in Real.fromInt hits / Real.fromInt nq end
-  in
-    if nq = 0 then []
-    else map_filter (fn (uk, exp_pat_strs) =>
-           let val r = rate exp_pat_strs
-           in if r > 0.0 then SOME (uk, r) else NONE end)
-         experiences
-  end
+    fun rates () =
+      let
+        val declared =
+          Experience.declared context Experience.Proof
+          |> map (fn (uk, {goal_patterns, ...} : Experience.declaration, _) =>
+               (uk, map #2 goal_patterns))
+        fun rate (uk, exp_pat_strs) =
+          let
+            val exp_pats =
+              (case AList.lookup (op =) declared uk of
+                SOME ts => ts
+              | NONE => #1 (parse_patterns context (exp_pat_strs, [])))
+            val hits = length (filter (fn q => exists (fn e => hit (q, e)) exp_pats) query_pats)
+          in Real.fromInt hits / Real.fromInt nq end
+      in
+        map_filter (fn exp as (uk, _) =>
+            let val r = rate exp
+            in if r > 0.0 then SOME (uk, r) else NONE end)
+          experiences
+      end
+  in if nq = 0 then [] else rates () end
 
 fun make_experiences_callback (ctxt_unpack : context_unpacker)
     : Remote_Procedure_Calling.callback' =
@@ -1294,6 +1321,66 @@ fun make_loaded_theory_hashes_callback (ctxt_unpack : context_unpacker)
     arg_schema = ctxt_unpack,
     ret_schema = packList packBytes,
     function = fn context => loaded_theory_hashes context,
+    timeout = NONE
+  }
+
+(* --- Declared experiences (experience.ML; see the signature) --- *)
+
+val unpack_category = unpackString >> Experience.category_of_name
+
+fun make_declared_digest_callback (ctxt_unpack : context_unpacker)
+    : Remote_Procedure_Calling.callback' =
+  Remote_Procedure_Calling.mk_callback {
+    name = \<^unchecked_name>\<open>Experience.declared_digest\<close>,
+    on_interrupt = Remote_Procedure_Calling.Reraise,
+    arg_schema = unpackPair (ctxt_unpack, unpack_category),
+    ret_schema = packBytes,
+    function = fn (context, category) => Experience.declared_digest context category,
+    timeout = NONE
+  }
+
+fun make_declared_keys_callback (ctxt_unpack : context_unpacker)
+    : Remote_Procedure_Calling.callback' =
+  Remote_Procedure_Calling.mk_callback {
+    name = \<^unchecked_name>\<open>Experience.declared_keys\<close>,
+    on_interrupt = Remote_Procedure_Calling.Reraise,
+    arg_schema = unpackPair (ctxt_unpack, unpack_category),
+    ret_schema = packPair (packBytes, packList Universal_Key.pack_universal_key),
+    function = fn (context, category) =>
+      (Experience.declared_digest context category,
+       map #1 (Experience.declared context category)),
+    timeout = NONE
+  }
+
+(*the records of the keys declared in the context, after the theory hashes of
+  their recorded theories are stored (the registry's one write path)*)
+fun declared_records context keys =
+  let
+    val records =
+      (Experience.declared context Experience.Proof @
+        Experience.declared context Experience.Formalization)
+      |> filter (member (op =) keys o #1)
+    val _ =
+      records |> map #3 |> distinct (op =)
+      |> List.app (fn thy_name =>
+           Theory_Hash_Store.store_theory_hash
+             (Theory.resolve_theory (Context.proof_of context) (thy_name, Position.none)))
+  in
+    records |> map (fn (uk, {name, when_to_use, experience, goal_patterns, ...}
+                             : Experience.declaration, thy_name) =>
+      (uk, name, when_to_use, experience, distinct (op =) (map #1 goal_patterns),
+       (thy_name, Theory_Hash.hash_of_long context thy_name)))
+  end
+
+fun make_declared_records_callback (ctxt_unpack : context_unpacker)
+    : Remote_Procedure_Calling.callback' =
+  Remote_Procedure_Calling.mk_callback {
+    name = \<^unchecked_name>\<open>Experience.declared_records\<close>,
+    on_interrupt = Remote_Procedure_Calling.Reraise,
+    arg_schema = unpackPair (ctxt_unpack, unpackList Universal_Key.unpack_universal_key),
+    ret_schema = packList (packTuple6 (Universal_Key.pack_universal_key, packString, packString,
+                   packString, packList packString, packPair (packString, packBytes))),
+    function = fn (context, keys) => declared_records context keys,
     timeout = NONE
   }
 

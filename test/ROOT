@@ -20,3 +20,4 @@ session Isabelle_RPC_Test = "HOL-Library" +
     Test_Thm_Key_Cache
     Test_Print_Term
     Test_PIDE_Loader
+    Test_Declared_Experience

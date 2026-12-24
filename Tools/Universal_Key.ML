@@ -32,7 +32,8 @@
       0x01 = Constant, 0x02 = Theorem,
       0x03 = Type, 0x04 = Class, 0x05 = Locale,
       0x06 = Theorem_Collection, 0x07 = Method,
-      0x08 = Experience (Python side only),
+      0x08 = Experience (an agent-written one's key is computed in Python,
+             a declared one's in experience.ML),
       0x12 = Introduction_Rule, 0x22 = Elimination_Rule,
       0x32 = Induction_Rule, 0x42 = Case_Split_Rule
   - entity: variable-length payload identifying the entity within its theory.
@@ -191,6 +192,9 @@ val out_of_range_msg : string -> int -> int -> string -> string
    build_key/ent_digest128_15 below. *)
 val thm_digest15        : thm -> Word8Vector.vector
 val theorem_key_digest  : universal_key -> Word8Vector.vector option
+(* the 32-byte key <theory hash> <tag> <first 15 bytes of the digest>, the shape of
+   theorem, rule and experience keys *)
+val key_of_digest128    : Theory_Hash.hash -> Word8.word -> Term_Digest.digest128 -> universal_key
 (* O(1) re-tag of a 32-byte thm-shaped key (theorem or any rule kind) to another
    kind, by overwriting tag byte 16.  Because build_thm_key makes ONLY byte 16
    tag-dependent (the 16-byte thy_hash and 15-byte thm128 payload depend solely on
@@ -451,6 +455,8 @@ fun build_key (thy_hash : Theory_Hash.hash) (tag : Word8.word)
     write_ent buf 17;
     Word8Array.vector buf
   end
+
+fun key_of_digest128 thy_hash tag d = build_key thy_hash tag (ent_digest128_15 d)
 
 (* Standalone theorem-key payload (see signature comment): the first 15 bytes
    of thm128, i.e. bytes 17..31 of a full theorem key, without prefix or tag. *)
@@ -772,7 +778,7 @@ fun build_thm_key (cache : thm_uk_cache option) (context : Context.generic)
   cached_thm_key cache tag thm (fn () =>
     let
       val (thy_hash, prov, _) = thm_constituents context thm
-      val uk = build_key thy_hash tag (ent_digest128_15 (Term_Digest.thm128 thm))
+      val uk = key_of_digest128 thy_hash tag (Term_Digest.thm128 thm)
       val _ = Synchronized.change_result registry_lock
                 (fn () => (UK_Table.update constituents_registry (uk, prov), ()))
     in uk end)
