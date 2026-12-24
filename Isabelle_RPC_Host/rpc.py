@@ -13,7 +13,7 @@ import threading
 import time
 import traceback
 from enum import IntEnum
-from typing import Callable, TypeAlias, Any, Awaitable
+from typing import Callable, TypeAlias, Any, Awaitable, NoReturn
 import importlib
 import uuid
 
@@ -304,14 +304,14 @@ def isabelle_remote_procedure(name: str):
         return func
     return decorator
 
-def _end_attached_host() -> None:
-    """Exit, ending first the child processes this host left running: it has left the
-    process group that Isabelle kills, and they with it."""
+def end_host(code: int = 0) -> NoReturn:
+    """Exit, ending first the child processes this host left running.  For a host that
+    leads a process group of its own, as an attached one does."""
     if os.name == "posix":
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, signal.SIG_IGN)  # this process is in the group too
         os.killpg(0, signal.SIGTERM)
-    os._exit(0)
+    os._exit(code)
 
 class Server:
 
@@ -471,14 +471,14 @@ class Server:
         asyncio.run_coroutine_threadsafe(self._end_when_answered(), self._loop)
         time.sleep(seconds)
         self.logger.warning(f"Requests still in progress after {seconds:g} s - exiting")
-        _end_attached_host()
+        end_host()
 
     async def _end_when_answered(self) -> None:
         # Not the listeners closed first: without the host's own, serve_forever and
         # with it the event loop would end, and cancel what is in progress.
-        await self._all_answered.wait()
+        await self.answered()
         self.logger.info("Every request answered - exiting")
-        _end_attached_host()
+        end_host()
 
     async def listen(self, address: str) -> asyncio.Server:
         """Serve at `address`, `host:port`, too; port 0 is the system's choice.  The
@@ -497,6 +497,10 @@ class Server:
         self.running = True
         self.port = self._server.sockets[0].getsockname()[1]
         self.addr = f"{self.host}:{self.port}"
+
+    async def answered(self) -> None:
+        """Returns once no request is being answered."""
+        await self._all_answered.wait()
 
     async def run_server(self) -> None:
         """Serve until cancelled; `start` first, unless the caller has."""

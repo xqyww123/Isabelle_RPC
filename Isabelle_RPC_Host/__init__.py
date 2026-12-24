@@ -1,7 +1,7 @@
 from .rpc import (
     IsabelleError, IsabelleInterrupt, Connection,
     RemoteProcedure, Remote_Procedures, isabelle_remote_procedure,
-    Server,
+    Server, end_host,
     isabelle_home_user, mk_logger_, launch_server_, fork_and_launch__, run_attached__,
     _load_remote_procedures,
 )
