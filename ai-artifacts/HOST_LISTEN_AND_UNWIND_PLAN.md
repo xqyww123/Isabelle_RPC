@@ -1,8 +1,7 @@
 # The RPC host: where it listens, and how an attached one ends
 
 Status: revision 2, 2026-12-23. Reviewed (Workflow `wf_8c03b995-b73`), and
-implemented the same day; the release 0.8.0 (§4) is still to come. Windows
-is tried by a dry run of release-conda.yml before it.
+implemented the same day; the release 0.8.0 (§4) is still to come.
 
 TAT's cluster needs three things of this library. Its design is in
 contrib/Theory-Agent-over-Trees/ai-artifacts: TAT_STARTUP_PLAN.md §3.4, §9
@@ -218,4 +217,7 @@ then releases a request of another connection; the group killed as
   process killed by SIGKILL the host lived on for 7.8 s, with the JVM ended
   by SIGTERM for 8.1 s. The clean-up was done each time, and no process was
   left.
-- Not tried: macOS, Windows.
+- On Windows (a dry run of release-conda.yml on GitHub) the package's tests
+  pass, `start`, `listen`, a port in use and the watched lifeline among
+  them.
+- Not tried: macOS.
