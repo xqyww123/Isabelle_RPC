@@ -114,6 +114,8 @@ signature CONTEXT_CALLBACKS = sig
   val accessible_entry_of_fact : Facts.T -> string -> Name_Space.entry option
   val parse_patterns : Context.generic -> string list * string list -> term list * typ list * string list
   val mk_name_filter : string list -> string -> bool
+  val mk_thm_scope_filter : Context.generic -> Context.generic -> bool ->
+    string list -> string list -> (string list -> bool) * string list
   (* Whether a proposition matches every pattern.  Nothing bounds the number of
      matches: a bound would drop true matches from a search. *)
   val mk_prop_pattern_matcher : Proof.context -> term list -> typ list -> term -> bool
@@ -1404,6 +1406,21 @@ fun make_constants_callback filter_opt (ctxt_unpack : context_unpacker)
                     (fn name => const_pat_filter name andalso name_filter name) filter_opt
       in (entries, include_warnings @ warnings) end)
 
+(* Match constituent theories in the resolved context.  Include warnings
+   refer to the theories loaded in the original request context. *)
+fun mk_thm_scope_filter context ctx the_theory_only exclude theories_include =
+  let
+    val target_name = Context.theory_long_name (Context.theory_of ctx)
+    val exclude_set = if the_theory_only then NONE else SOME (Strhashtab.make_set exclude)
+    val (include_pred, warnings) = mk_include_filter context theories_include
+    fun scope_ok [] = true
+      | scope_ok theories =
+          (case exclude_set of
+            NONE => member (op =) theories target_name
+          | SOME es => not (forall (Strhashtab.defined es) theories)) andalso
+          exists include_pred theories
+  in (scope_ok, warnings) end
+
 (* Shared engine for theorem-like entities (theorems + the four rule kinds).
    Two passes over a single key_seen / name_memo:
      (1) LIVE: candidates produced by `mk_live` (a (display, filter_name, thm,
@@ -1425,11 +1442,9 @@ fun make_thm_like_callback cb_name key_of mk_live filter_opt cache_opt
       let
         val ctx = resolve_ctx context target_thy_opt
         val thy = Context.theory_of ctx
-        val target_name = Context.theory_long_name thy
         val facts = Context.cases Global_Theory.facts_of Proof_Context.facts_of ctx
-        val exclude_set = if the_theory_only then NONE
-                          else SOME (Strhashtab.make_set exclude)
-        val (include_pred, include_warnings) = mk_include_filter context theories_include
+        val (scope_ok, include_warnings) =
+          mk_thm_scope_filter context ctx the_theory_only exclude theories_include
         val ctxt = Context.cases Proof_Context.init_global I ctx
         val (term_pats, type_pats, warnings) = parse_patterns ctx (term_pat_strs, type_pat_strs)
         val prop_matches = mk_prop_pattern_matcher ctxt term_pats type_pats
@@ -1440,14 +1455,6 @@ fun make_thm_like_callback cb_name key_of mk_live filter_opt cache_opt
         val key_seen = Bytehashtab.empty 128
         (* per-query memo for live display-name resolution: coll -> member thms *)
         val name_memo : thm list Strhashtab.table = Strhashtab.empty 16
-
-        (* constituent-theory scope filter, shared by both passes *)
-        fun scope_ok ct =
-          let val dominated = case exclude_set of
-                   NONE => not (null ct) andalso not (member (op =) ct target_name)
-                 | SOME es => not (null ct) andalso forall (fn c => Strhashtab.defined es c) ct
-              val included = null ct orelse exists include_pred ct
-          in not dominated andalso included end
 
         (* --- LIVE pass --- *)
         val snapshot = Option.map #2 cache_opt
