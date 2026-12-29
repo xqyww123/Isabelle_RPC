@@ -120,6 +120,23 @@ signature CONTEXT_CALLBACKS = sig
      matches: a bound would drop true matches from a search. *)
   val mk_prop_pattern_matcher : Proof.context -> term list -> typ list -> term -> bool
 
+  (* A search pattern as read (PATTERN_PLACEHOLDER_PLAN.md §4.3): a term in which each variable
+     of the table is a placeholder, applied to its arguments, with the candidates it may be read
+     as; the holes, where a structure was set apart; and each variable lifted over the pattern's
+     binders, with the number of its leading bound arguments.  plain_pattern: no placeholder. *)
+  type pattern_as_read =
+    {term: term, table: (indexname * term list) list, holes: unit Vartab.table, lifted: int Vartab.table}
+  val plain_pattern : term -> pattern_as_read
+  (* Whether the proposition matches the pattern at some subterm, for some choice of candidates *)
+  val matches_subterm_relaxed : Proof.context -> unit Strhashtab.table -> pattern_as_read -> term -> bool
+  (* The search at one subterm, given for each placeholder the indices of the candidates left,
+     with its number of runs.  fit judges a run that succeeds: the choices noted, as indices of
+     placeholders and candidates, its bindings, and whether its term had its lifted variables
+     bare; with need_name a run counts only where its term has a name. *)
+  val search_runs : unit Strhashtab.table ->
+    {fit: {noted: (int * int) list, insts: Envir.tenv, bare: bool} -> bool, need_name: bool} ->
+    pattern_as_read -> int list list -> term -> {found: bool, runs: int}
+
   (* For a dynamic fact, return its current members in the given context;
      for a static fact or a missing name, NONE.  Generalizes the previous
      named_theorems-only handling to any dynamic fact (e.g. the raw
@@ -388,7 +405,33 @@ fun matches_subterm ctxt (pat, obj) =
    of_nat/of_int/of_real/…).  The matchers here are copied from PLPR_Pattern
    (Performant_Isabelle_ML/library/pattern.ML) with typ_match removed and the
    coercion-skip added; unify_relaxed below is the analogous relaxed copy of the
-   Isabelle stdlib higher-order *pattern* unifier (Pure/pattern.ML `unify`). *)
+   Isabelle stdlib higher-order *pattern* unifier (Pure/pattern.ML `unify`).
+   For a search pattern with placeholders (PATTERN_PLACEHOLDER_PLAN.md §5.2) the two matchers
+   take a test for placeholders, and the first-order one asks before each attempt at an
+   application; every other caller passes NONE and make_attempt, which is today's matcher. *)
+
+(* Raised by the matchers at a placeholder whose candidate is not chosen yet *)
+exception PLACEHOLDER of indexname
+
+(* The first-order matcher's three attempts at an application f $ t against g $ u, in order *)
+datatype attempt_kind = As_It_Stands | Proposition_Coercion_Skipped | Pattern_Coercion_Skipped
+type attempt =
+  {kind: attempt_kind, pattern: term * term, proposition: term * term, insts: Envir.tenv}
+type match_env = Type.tyenv * Envir.tenv
+
+fun make_attempt (_ : attempt) (d : unit -> match_env) = d ()
+
+(* the outermost, leftmost placeholder *)
+fun first_placeholder is_ph =
+  let
+    fun first (Var (xi, _)) = if is_ph xi then SOME xi else NONE
+      | first (Abs (_, _, b)) = first b
+      | first (f $ u) = (case first f of NONE => first u | some => some)
+      | first _ = NONE
+  in first end
+
+fun stop_at_placeholder first t =
+  (case first t of SOME xi => raise PLACEHOLDER xi | NONE => ())
 
 local
   open Pattern (* for MATCH exception, Unif exception *)
@@ -428,12 +471,25 @@ local
   val incr_t = mapbnd_t (fn i => i+1);
 
   (* First-order matching — type-agnostic, coercion-transparent.
-     Copied from PLPR_Pattern.first_order_match with typ_match removed. *)
-  fun first_order_match_relaxed (ignores : unit Strhashtab.table)
-        fixed_bounds bv_tys (t,u) env =
+     Copied from PLPR_Pattern.first_order_match with typ_match removed.  With placeholders it
+     raises at a node headed by one and at an abstraction that holds one (§5.2, instances 1
+     and 3); `attempt` may pass an attempt by, raising MATCH in its place. *)
+  fun first_order_match_relaxed (ignores : unit Strhashtab.table) phs
+        (attempt : attempt -> (unit -> match_env) -> match_env) fixed_bounds bv_tys (t,u) env =
     let
       val bs = Inttab.make_set (loose_bnos u)
-      fun mtch bv_tys lev (instsp as (tyinsts,insts)) = fn
+      val stop =
+        (case phs of
+          NONE => K ()
+        | SOME is_ph =>
+            let val first = first_placeholder is_ph
+            in fn Abs (_, _, b) => stop_at_placeholder first b
+                | t => (case head_of t of
+                          Var (xi, _) => if is_ph xi then raise PLACEHOLDER xi else ()
+                        | _ => ())
+            end)
+      fun mtch bv_tys lev instsp (tu as (t, _)) = (stop t; mtch' bv_tys lev instsp tu)
+      and mtch' bv_tys lev (instsp as (tyinsts,insts)) = fn
           (Var(ixn,T), t)  =>
             if forall (Inttab.defined bs) (loose_bnos t)
             then (case Envir.lookup1 insts (ixn, T) of
@@ -448,28 +504,37 @@ local
         | (Abs(_,_,t), Abs(_,U,u))  =>
             mtch bv_tys lev instsp (t,u)
         | (f$t, g$u) =>
-            (mtch bv_tys lev (mtch bv_tys lev instsp (f,g)) (t, u)
-             handle MATCH =>
-               (case g of Const(name,_) =>
-                  if Strhashtab.defined ignores name
-                  then mtch bv_tys lev instsp (f$t, u)
-                  else raise MATCH
-                | _ => raise MATCH)
-             handle MATCH =>
-               (case f of Const(name,_) =>
-                  if Strhashtab.defined ignores name
-                  then mtch bv_tys lev instsp (t, g$u)
-                  else raise MATCH
-                | _ => raise MATCH))
+            let
+              fun try kind d =
+                attempt {kind = kind, pattern = (f, t), proposition = (g, u), insts = insts} d
+            in
+              (try As_It_Stands (fn () => mtch bv_tys lev (mtch bv_tys lev instsp (f,g)) (t, u))
+               handle MATCH =>
+                 (case g of Const(name,_) =>
+                    if Strhashtab.defined ignores name
+                    then try Proposition_Coercion_Skipped (fn () => mtch bv_tys lev instsp (f$t, u))
+                    else raise MATCH
+                  | _ => raise MATCH)
+               handle MATCH =>
+                 (case f of Const(name,_) =>
+                    if Strhashtab.defined ignores name
+                    then try Pattern_Coercion_Skipped (fn () => mtch bv_tys lev instsp (t, g$u))
+                    else raise MATCH
+                  | _ => raise MATCH))
+            end
         | (t, Abs(_,T,u))  => mtch (T::bv_tys) (lev+1) instsp ((incr_t t)$(Bound 0), u)
         | _ => raise MATCH
     in mtch bv_tys 0 env (t,u) end;
 
   (* Higher-order pattern matching — type-agnostic, coercion-transparent.
-     Copied from PLPR_Pattern.match with typ_match removed. *)
-  fun match_relaxed (ignores : unit Strhashtab.table)
+     Copied from PLPR_Pattern.match with typ_match removed, and without its restart in the
+     first-order matcher, which match_relaxed adds.  With placeholders it raises at a variable
+     that is one or whose arguments hold one, and at an abstraction that holds one met by a
+     non-abstraction (§5.2, instances 1 to 3). *)
+  fun match_ho (ignores : unit Strhashtab.table) phs
         (fixed_bounds : int -> bool) bvs (po as (pat,obj)) envir =
   let
+    val stop = (case phs of NONE => K () | SOME is_ph => stop_at_placeholder (first_placeholder is_ph))
     val len_initial = length bvs
     fun match_bind_t(itms,binders,ixn,T,is,t) =
       let val len = length binders
@@ -490,7 +555,8 @@ local
         Abs(ns,Ts,ts) =>
           (case obj of
              Abs(nt,Tt,tt) => mtch ((nt,Tt)::binders) (ts,tt) env
-           | _ => let val Tt = Envir.subst_type iTs Ts
+           | _ => let val _ = stop ts
+                      val Tt = Envir.subst_type iTs Ts
                   in mtch((ns,Tt)::binders) (ts,(incr_t obj)$Bound(0)) env end)
       | _ => (case obj of
                 Abs(nt,Tt,tt) =>
@@ -506,7 +572,11 @@ local
                 else rigrig1(iTs, oargs)
       in case ph of
            Var(ixn,T) =>
-             let val is = ints_of_t pargs
+             let val _ =
+                   (case phs of
+                     SOME is_ph => if is_ph ixn then raise PLACEHOLDER ixn else List.app stop pargs
+                   | NONE => ())
+                 val is = ints_of_t pargs
              in case Envir.lookup1 itms (ixn, T) of
                   NONE => (iTs,match_bind_t(itms,binders,ixn,T,is,obj))
                 | SOME u => if Envir.aeconv (obj, red_t u is []) then env
@@ -539,11 +609,12 @@ local
              end
       end;
 
-    val bvtys = map snd bvs
-  in mtch bvs po envir
-     handle Pattern =>
-       first_order_match_relaxed ignores (K true) bvtys po envir
-  end;
+  in mtch bvs po envir end;
+
+  fun match_relaxed ignores phs attempt fixed_bounds bvs po envir =
+    match_ho ignores phs fixed_bounds bvs po envir
+    handle Pattern =>
+      first_order_match_relaxed ignores phs attempt (K true) (map snd bvs) po envir;
 
   (* Higher-order *pattern* unification — type-agnostic, coercion-transparent.
      A relaxed copy of the Isabelle stdlib unifier (Pure/pattern.ML `unify`):
@@ -710,8 +781,10 @@ local
 
 in
 
+val env0 : match_env = (Vartab.empty, Vartab.empty)
+
 fun matches_relaxed ignores fixed_bounds bvs po =
-  (match_relaxed ignores fixed_bounds bvs po (Vartab.empty, Vartab.empty); true)
+  (match_relaxed ignores NONE make_attempt fixed_bounds bvs po env0; true)
   handle MATCH => false
        | TYPE _ => false
 
@@ -723,7 +796,7 @@ fun unifies_relaxed ignores (t, u) =
   let
     val maxidx = Int.max (Term.maxidx_of_term t, Term.maxidx_of_term u)
     fun fo (a, b) =
-      (first_order_match_relaxed ignores (K true) [] (a, b) (Vartab.empty, Vartab.empty); true)
+      (first_order_match_relaxed ignores NONE make_attempt (K true) [] (a, b) env0; true)
       handle MATCH => false | TYPE _ => false
   in
     (unif_relaxed ignores [] (t, u) (Envir.empty maxidx); true)
@@ -733,6 +806,19 @@ fun unifies_relaxed ignores (t, u) =
          | Pattern => fo (t, u) orelse fo (u, t)
   end
 
+(* The object and each of its subterms, a bound variable opened as a fresh free one *)
+fun subterm_walk ctxt hit obj =
+  let
+    fun walk ob ctxt' =
+      hit ob orelse
+        (case ob of
+          Abs _ =>
+            let val ((_, t'), ctxt'') = Variable.dest_abs ob ctxt'
+            in walk t' ctxt'' end
+        | t $ u => walk t ctxt' orelse walk u ctxt'
+        | _ => false)
+  in walk obj ctxt end
+
 (* Two-flag relaxed subterm hit (§4.2 of EXPERIENCE_MEMORY.md):
    `unify`   true  => relaxed unifiability (unifies_relaxed, bidirectional-capable);
              false => one-directional relaxed match (pat ⊑ obj);
@@ -741,20 +827,227 @@ fun hit_relaxed {unify, subterm} ctxt ignores (pat, obj) =
   let
     fun hit1 ob = if unify then unifies_relaxed ignores (pat, ob)
                            else matches_relaxed ignores (K true) [] (pat, ob)
-    fun walk ob ctxt' =
-      hit1 ob orelse
-      (subterm andalso
-        (case ob of
-          Abs _ =>
-            let val ((_, t'), ctxt'') = Variable.dest_abs ob ctxt'
-            in walk t' ctxt'' end
-        | t $ u => walk t ctxt' orelse walk u ctxt'
-        | _ => false));
-  in walk obj ctxt end
+  in if subterm then subterm_walk ctxt hit1 obj else hit1 obj end
 
-(* Back-compat alias: match-mode subterm hit used by mk_prop_pattern_matcher. *)
-fun matches_subterm_relaxed ctxt ignores po =
-  hit_relaxed {unify = false, subterm = true} ctxt ignores po
+
+(* --- Search patterns with placeholders (PATTERN_PLACEHOLDER_PLAN.md §5) ---
+   A pattern as read is a term with placeholders, each with its candidates.  At each subterm a
+   search chooses candidates as far as runs of the matcher meet placeholders, and passes by
+   attempts at a coercion where a first success would hide a later one (§5.3).  Every run is
+   today's matcher on today's preparation of a partly filled term; an empty table, with no hole,
+   is today's full match. *)
+
+(* holes: the variables that stand where a structure was set apart; lifted: each variable that
+   reading applied to the bound variables in scope, with their number (§4.4 step 7) *)
+type pattern_as_read =
+  {term: term, table: (indexname * term list) list, holes: unit Vartab.table, lifted: int Vartab.table}
+
+fun plain_pattern t : pattern_as_read =
+  {term = t, table = [], holes = Vartab.empty, lifted = Vartab.empty}
+
+(* the preparation of a pattern for the full match (SEARCH_INDEX_PLAN.md §4.3) *)
+val prepare_pattern = expand_abs o Envir.beta_eta_contract
+
+(* the term with each lifted variable bare: without its leading bound arguments *)
+fun bare_lifted lifted =
+  let
+    fun bare t =
+      (case strip_comb t of
+        (v as Var (xi, _), args) =>
+          list_comb (v, map bare (drop (the_default 0 (Vartab.lookup lifted xi)) args))
+      | (Abs (x, T, b), args) => list_comb (Abs (x, T, bare b), map bare args)
+      | (h, args) => list_comb (h, map bare args))
+  in bare end
+
+(* each choice is a placeholder's index with its candidate's, in order *)
+structure Noted_Table = Table(type key = (int * int) list val ord = list_ord (prod_ord int_ord int_ord));
+
+datatype preparation =
+    Prepared of {term: term, open_ph: bool, named: bool}  (*open_ph: it holds a placeholder*)
+  | Raises of indexname
+
+datatype entry =
+    Noted of int * int * int list  (*a placeholder, its candidate, the further ones*)
+  | Attempt of {counts: bool, further: bool, made: bool, returned: bool Unsynchronized.ref,
+      keyed: (int * int) list Unsynchronized.ref}
+
+datatype outcome = Stopped of indexname | Matched of Envir.tenv * bool * bool | Failed
+
+(* The search over assignments (§5.3), made once for a query.  It gives, for the candidates that
+   are left of each placeholder for a proposition, the search at a subterm and its number of runs.
+   fit judges a run that succeeds, given the noted choices, its bindings and whether its term was
+   bare (§5.7); with need_name a run counts only where its prepared term has a name (§5.4). *)
+fun mk_search ignores {fit, need_name} ({term, table, holes, lifted} : pattern_as_read) =
+  let
+    val index = Vartab.make (map_index (fn (i, (xi, _)) => (xi, i)) table)
+    val is_ph = Vartab.defined index
+    val first_ph = first_placeholder is_ph
+    val xis = Vector.fromList (map #1 table)
+    val cands = Vector.fromList (map (Vector.fromList o #2) table)
+    val is_hole = Vartab.defined holes
+    fun has_hole t = Term.exists_subterm (fn Var (xi, _) => is_hole xi | _ => false) t
+    val holey = Vector.fromList (map (exists has_hole o #2) table)
+    val noting = not (Vartab.is_empty holes)
+    val lifting = not (Vartab.is_empty lifted)
+    val bare = bare_lifted lifted
+    fun named t = exists (not o Strhashtab.defined ignores) (get_names t)
+
+    (*the index plan's preparation; a root abstraction that holds a placeholder raises (instance 4)*)
+    fun preparation t =
+      let val t' = Envir.beta_eta_contract t
+      in
+        (case (t', first_ph t') of
+          (Abs _, SOME xi) => Raises xi
+        | (_, ph) =>
+            let val t'' = expand_abs t'
+            in Prepared {term = t'', open_ph = is_some ph, named = not need_name orelse named t''} end)
+      end
+    (*bare is run itself where bareness changes nothing*)
+    fun prepare noted =
+      let
+        val filled = Term.subst_Vars (map (fn (i, c) =>
+          (Vector.sub (xis, i), Vector.sub (Vector.sub (cands, i), c))) noted) term
+        val run = preparation filled
+        val bare_filled = if lifting then bare filled else filled
+      in {run = run, bare = if bare_filled aconv filled then run else preparation bare_filled} end
+    (*kept for each set of noted choices, so that a run's nodes are the same in every run*)
+    val cache = Synchronized.var "search_preparations" Noted_Table.empty
+    fun prepared noted =
+      Synchronized.change_result cache (fn tab =>
+        (case Noted_Table.lookup tab noted of
+          SOME p => (p, tab)
+        | NONE => let val p = prepare noted in (p, Noted_Table.update (noted, p) tab) end))
+
+    (*an attempt counts where its pattern side holds a hole not yet bound, free or not, or a
+      placeholder one of whose candidates has a hole*)
+    fun open_in insts =
+      Term.exists_subterm (fn Var (xi, _) =>
+          (is_hole xi andalso not (Vartab.defined insts xi)) orelse
+          (case Vartab.lookup index xi of SOME i => Vector.sub (holey, i) | NONE => false)
+        | _ => false)
+    fun open_side ({pattern = (f, t), insts, ...} : attempt) = open_in insts f orelse open_in insts t
+    fun coercion (Const (c, _)) = Strhashtab.defined ignores c
+      | coercion _ = false
+    (*the matcher follows it by another attempt on MATCH*)
+    fun followed ({kind = As_It_Stands, pattern = (f, _), proposition = (g, _), ...} : attempt) =
+          coercion g orelse coercion f
+      | followed {kind = Proposition_Coercion_Skipped, pattern = (f, _), ...} = coercion f
+      | followed _ = false
+    fun same_bindings (a, b) =
+      pointer_eq (a, b) orelse
+      eq_list (fn ((x, (_, t)), (y, (_, u))) => x = y andalso t aconv u) (Vartab.dest a, Vartab.dest b)
+    fun same (a : attempt, b : attempt) =
+      #kind a = #kind b andalso
+      pointer_eq (#1 (#pattern a), #1 (#pattern b)) andalso pointer_eq (#2 (#pattern a), #2 (#pattern b)) andalso
+      pointer_eq (#1 (#proposition a), #1 (#proposition b)) andalso
+      pointer_eq (#2 (#proposition a), #2 (#proposition b)) andalso same_bindings (#insts a, #insts b)
+
+    fun search_at remaining {run = start_run, bare = start_bare} initial ob =
+      let
+        val runs = Unsynchronized.ref 0
+        val seen = Unsynchronized.ref ([] : ((int * int) list * attempt list) list)
+        fun known noted a =
+          (case AList.lookup (op =) (!seen) noted of
+            SOME l => exists (fn b => same (a, b)) l
+          | NONE => false)
+        fun remember noted a = seen := AList.map_default (op =) (noted, []) (cons a) (!seen)
+        fun run stack =
+          let
+            val _ = runs := !runs + 1
+            val entries = rev stack
+            val chosen = map_filter (fn Noted (i, c, _) => SOME (i, c) | _ => NONE) entries
+            val noted = sort (prod_ord int_ord int_ord) (initial @ chosen)
+            val {run = run_prep, bare = bare_prep} =
+              if null chosen then {run = start_run, bare = start_bare} else prepared noted
+            (*a new run gives the attempts it meets the noted answers, in order*)
+            val replay = Unsynchronized.ref (filter (fn Attempt _ => true | _ => false) entries)
+            val fresh = Unsynchronized.ref ([] : entry list)
+            fun note e = fresh := e :: !fresh
+            fun at a d =
+              (case !replay of
+                Attempt {counts, made, returned, keyed, ...} :: rest =>
+                  (replay := rest;
+                   if counts andalso !keyed <> noted
+                   then (keyed := noted; if known noted a then () else remember noted a) else ();
+                   if made then let val r = d () in returned := true; r end else raise MATCH)
+              | _ =>
+                  let val c = open_side a in
+                    if c andalso known noted a then
+                      (note (Attempt {counts = true, further = false, made = false,
+                         returned = Unsynchronized.ref false, keyed = Unsynchronized.ref noted});
+                       raise MATCH)
+                    else
+                      let
+                        val returned = Unsynchronized.ref false
+                        val _ = if c then remember noted a else ()
+                        val _ = note (Attempt {counts = c, further = c andalso followed a, made = true,
+                          returned = returned, keyed = Unsynchronized.ref noted})
+                        val r = d ()
+                      in returned := true; r end
+                  end)
+            val attempt = if noting then at else make_attempt
+            (*a term without a placeholder and without a name cannot count*)
+            fun go (Raises xi) _ _ = raise PLACEHOLDER xi
+              | go (Prepared {open_ph = false, named = false, ...}) _ _ = Failed
+              | go (Prepared {term = t, open_ph, named}) ho_only is_bare =
+                  let val phs = if open_ph then SOME is_ph else NONE
+                  in
+                    Matched (#2 (if ho_only then match_ho ignores phs (K true) [] (t, ob) env0
+                       else match_relaxed ignores phs attempt (K true) [] (t, ob) env0), is_bare, named)
+                    handle MATCH => Failed | TYPE _ => Failed
+                  end
+            (*a lifted term goes to the higher-order matcher alone, and where it raises Pattern
+              the term with its lifted variables bare to today's matcher*)
+            val outcome =
+              (if pointer_eq (run_prep, bare_prep) then go run_prep false false
+               else (go run_prep true false handle Pattern => go bare_prep false true))
+              handle PLACEHOLDER xi => Stopped xi
+            val stack' = !fresh @ stack
+          in
+            (case outcome of
+              Stopped xi =>
+                let val i = the (Vartab.lookup index xi) in
+                  (case Vector.sub (remaining, i) of
+                    c :: rest => run (Noted (i, c, rest) :: stack')
+                  | [] => back stack')
+                end
+            | Matched (insts, is_bare, named) =>
+                (named andalso fit {noted = noted, insts = insts, bare = is_bare}) orelse back stack'
+            | Failed => back stack')
+          end
+        (*the newest choice with a further value takes it*)
+        and back [] = false
+          | back (Noted (i, _, c :: rest) :: older) = run (Noted (i, c, rest) :: older)
+          | back (Attempt {counts, further = true, made = true, returned, keyed} :: older) =
+              if !returned
+              then run (Attempt {counts = counts, further = true, made = false, returned = returned,
+                keyed = keyed} :: older)
+              else back older
+          | back (_ :: older) = back older
+        val found = run []
+      in {found = found, runs = !runs} end
+  in
+    fn remaining =>
+      let
+        val initial = Vector.foldri (fn (i, [c], acc) => (i, c) :: acc | (_, _, acc) => acc) [] remaining
+        val start = prepared initial
+      in search_at remaining start initial end
+  end
+
+(* The search at one subterm, given the candidates left of each placeholder *)
+fun search_runs ignores tests p remaining = mk_search ignores tests p (Vector.fromList remaining)
+
+(* The subterm walk of hit_relaxed with the search at each subterm, every candidate left.
+   Without placeholders and holes it is hit_relaxed's match mode. *)
+fun matches_subterm_relaxed ctxt ignores (p as {term, table, holes, lifted} : pattern_as_read) =
+  if null table andalso Vartab.is_empty holes andalso Vartab.is_empty lifted then
+    let val t = prepare_pattern term
+    in fn obj => hit_relaxed {unify = false, subterm = true} ctxt ignores (t, obj) end
+  else
+    let
+      val at = search_runs ignores {fit = K true, need_name = false} p
+        (map (fn (_, cs) => 0 upto length cs - 1) table)
+    in subterm_walk ctxt (#found o at) end
 
 end (* local *)
 
@@ -1019,16 +1312,18 @@ fun mk_prop_pattern_matcher ctxt (term_pats : term list) (type_pats : typ list) 
         val typ_inst = Sign.typ_instance thy
         val ignores = coercion_ignores
         fun prepare pat (simple, others) =
-          (case simple_matcher ignores pat of
-            SOME matches => (matches :: simple, others)
-          | NONE => (simple, (pat, filter_out (Strhashtab.defined ignores) (get_names pat)) :: others))
-        val (simple, others) =
-          fold_rev (prepare o expand_abs o Envir.eta_contract) term_pats ([], [])
+          let val prepared = prepare_pattern pat in
+            (case simple_matcher ignores prepared of
+              SOME matches => (matches :: simple, others)
+            | NONE =>
+                (simple, (matches_subterm_relaxed ctxt ignores (plain_pattern pat),
+                  filter_out (Strhashtab.defined ignores) (get_names prepared)) :: others))
+          end
+        val (simple, others) = fold_rev prepare term_pats ([], [])
         fun match_others prop =
           let val prop_names = get_names prop
-          in forall (fn (pat, names) =>
-               not (null names) andalso subset (op =) (names, prop_names)
-               andalso matches_subterm_relaxed ctxt ignores (pat, prop)) others
+          in forall (fn (matches, names) =>
+               not (null names) andalso subset (op =) (names, prop_names) andalso matches prop) others
           end
         val type_pat_infos = mk_type_pat_infos type_pats
     in fn prop =>
