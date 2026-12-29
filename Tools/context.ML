@@ -793,6 +793,19 @@ fun mk_include_filter context names =
            (names ~~ pats_lower))
     in (pred, warnings) end
 
+(* Read a type pattern: each "_" a fresh schematic type variable, as in a term pattern.
+   read_typ leaves "_" as dummyT, and "_::s" as TFree "'_dummy_"; only type inference
+   of a term makes them variables (type_infer_context.ML). *)
+fun read_type_pattern ctxt s =
+  let
+    fun wildcard S i = (TVar (("'_dummy_", i), S), i + 1)
+    fun wild (Type ("dummy", [])) = wildcard []
+      | wild (TFree ("'_dummy_", S)) = wildcard S
+      | wild (Type (a, Ts)) = fold_map wild Ts #>> curry Type a
+      | wild T = pair T
+    val T = Syntax.read_typ ctxt s
+  in #1 (wild T (Term.maxidx_of_typ T + 1)) end
+
 (* Parse term and type pattern strings. Returns (term list, typ list, warnings).
    Empty input lists produce empty output lists (= no restriction).
    Warns when term patterns contain undeclared free variables
@@ -917,10 +930,10 @@ fun parse_patterns context (term_pat_strs, type_pat_strs) =
         (* Per-pattern (mirrors the term path): one malformed type pattern drops only
            itself, not all of them; and a type pattern that failed only because of a
            schematic var (e.g. (real, ?n) vec) is rescued via the same deschematize
-           fallback (?n -> _ = dummyT). *)
+           fallback (?n -> _, a wildcard). *)
         val (type_pairs, type_parse_warnings) =
           fold_rev (fn pat_str => fn (pairs, warns) =>
-            case Exn.capture (Syntax.read_typ ctxt_pat) pat_str of
+            case Exn.capture (read_type_pattern ctxt_pat) pat_str of
               Exn.Res T => ((pat_str, T) :: pairs, warns)
             | Exn.Exn exn =>
                 let fun dropped () =
@@ -929,7 +942,7 @@ fun parse_patterns context (term_pat_strs, type_pat_strs) =
                 in case deschematize pat_str of
                      NONE => dropped ()
                    | SOME s' =>
-                       (case Exn.capture (Syntax.read_typ ctxt_pat) s' of
+                       (case Exn.capture (read_type_pattern ctxt_pat) s' of
                           Exn.Res T =>
                             ((pat_str, T) :: pairs,
                              the_default (format_parse_exn exn ^ approx_suffix)
@@ -1060,7 +1073,7 @@ fun parse_target_type context "" = (NONE, [])
       let val ctxt = Context.cases Proof_Context.init_global I context
           val ctxt_pat = Proof_Context.set_mode Proof_Context.mode_pattern ctxt
       in
-        \<^try>\<open>(SOME (Syntax.read_typ ctxt_pat s), [])
+        \<^try>\<open>(SOME (read_type_pattern ctxt_pat s), [])
         catch _ =>
           (NONE, ["target_type " ^ quote s ^ " could not be parsed; filter ignored."])\<close>
       end

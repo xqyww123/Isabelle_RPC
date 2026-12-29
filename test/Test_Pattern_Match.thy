@@ -53,6 +53,27 @@ val _ = assert "both patterns" (both \<^prop>\<open>(a::nat) + b * c = d\<close>
 val typed = matcher ["?x + ?y"] ["int"]
 val _ = assert "a type pattern" (typed \<^prop>\<open>(a::int) + b = c\<close> andalso not (typed \<^prop>\<open>(a::nat) + b = c\<close>))
 
+(*"_" in a type pattern is a wildcard, each one apart, also with a sort*)
+fun type_check pat (yes, no) =
+  let val matches = matcher [] [pat]
+      val show = Syntax.string_of_term \<^context>
+  in
+    List.app (fn t => assert (pat ^ " finds " ^ show t) (matches t)) yes;
+    List.app (fn t => assert (pat ^ " does not find " ^ show t) (not (matches t))) no
+  end
+val _ = type_check "_ set" ([\<^prop>\<open>(A::nat set) = B\<close>], [\<^prop>\<open>(xs::nat list) = ys\<close>])
+val _ = type_check "(_, _) prod" ([\<^prop>\<open>fst (p::nat \<times> int) = n\<close>], [\<^prop>\<open>(n::nat) = m\<close>])
+val _ = type_check "(_::linorder) list"
+  ([\<^prop>\<open>(xs::nat list) = ys\<close>], [\<^prop>\<open>(xs::nat set list) = ys\<close>])
+(*a named type variable the fallback makes "_" is a wildcard too, with a warning*)
+val _ =
+  (case Context_Callbacks.parse_patterns (Context.Proof \<^context>) ([], ["(nat, ?n) prod"]) of
+    (_, [T], [_]) =>
+      assert "(nat, ?n) prod finds nat \<times> int"
+        (Context_Callbacks.mk_prop_pattern_matcher \<^context> [] [T]
+          \<^prop>\<open>fst (p::nat \<times> int) = n\<close>)
+  | _ => error "Test_Pattern_Match: (nat, ?n) prod is read, with one warning")
+
 (*nothing bounds the matches, whichever way a pattern is judged*)
 fun applied c n = exists_subterm (fn t =>
   (case strip_comb t of (Const (d, _), args) => c = d andalso length args >= n | _ => false))
