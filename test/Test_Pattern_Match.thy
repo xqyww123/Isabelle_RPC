@@ -10,7 +10,6 @@ begin
 ML \<open>
 local
 fun assert msg b = if b then () else error ("Test_Pattern_Match: " ^ msg)
-val _ = Strhashtab.update Context_Callbacks.coercion_ignores (\<^const_name>\<open>of_nat\<close>, ())
 
 fun matcher pats types =
   (case Context_Callbacks.parse_patterns (Context.Proof \<^context>) (pats, types) of

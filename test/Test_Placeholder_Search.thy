@@ -570,7 +570,7 @@ val _ = assert "a plain pattern, one run"
 
 (* hit_relaxed in both modes gives what it gave before the change (Isabelle_RPC e72ed7f): its match
    mode through mk_prop_pattern_matcher, its unify mode through experience_hit_rates.  Nothing here
-   holds a coercion, so the global coercion table does not matter. *)
+   holds a coercion. *)
 val _ =
   let
     val match_pats =

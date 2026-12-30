@@ -127,6 +127,9 @@ signature CONTEXT_CALLBACKS = sig
   type pattern_as_read =
     {term: term, table: (indexname * term list) list, holes: unit Vartab.table, lifted: int Vartab.table}
   val plain_pattern : term -> pattern_as_read
+  (* A pattern's term as the full match takes it: beta-normal, eta-contracted, its leading
+     abstractions made variables *)
+  val prepare_pattern : term -> term
   (* Whether the proposition matches the pattern at some subterm, for some choice of candidates *)
   val matches_subterm_relaxed : Proof.context -> unit Strhashtab.table -> pattern_as_read -> term -> bool
   (* The search at one subterm, given for each placeholder the indices of the candidates left,
@@ -136,6 +139,31 @@ signature CONTEXT_CALLBACKS = sig
   val search_runs : unit Strhashtab.table ->
     {fit: {noted: (int * int) list, insts: Envir.tenv, bare: bool} -> bool, need_name: bool} ->
     pattern_as_read -> int list list -> term -> {found: bool, runs: int}
+  (* Whether a proposition matches every pattern as read and every type pattern *)
+  val mk_pattern_matcher : Proof.context -> pattern_as_read list -> typ list -> term -> bool
+
+  (* The keys of SEARCH_INDEX_PLAN.md §4.3.  A pair is a constant, an argument's position from
+     it, and that argument's head.  keys_of_prop: a proposition's, its pairs from the
+     coercion-free copy of its beta-normal form; keys_of_pattern: those of a prepared pattern,
+     coercions aside. *)
+  type key_pair = string * int * string
+  type keys = {names: string list, pairs: key_pair list}
+  val keys_of_prop : unit Strhashtab.table -> term -> keys
+  val keys_of_pattern : unit Strhashtab.table -> term -> keys
+  (* The keys of a pattern as read (PATTERN_PLACEHOLDER_PLAN.md §6): of every reading; of each
+     candidate of each placeholder; of each combination of candidates of two nested placeholders,
+     by the indices of the outer and the inner one.  any_of: NONE where some part asks something;
+     otherwise the names of the term and of the candidates, one of which a proposition must hold
+     (none: the pattern asks no name and is rejected). *)
+  type pattern_keys =
+    {every: keys, candidates: keys list list, nested: ((int * int) * keys list) list,
+     any_of: string list option}
+  val keys_of_pattern_as_read : unit Strhashtab.table -> pattern_as_read -> pattern_keys
+  (* Whether the lookup of a pattern's keys proposes a proposition with these keys *)
+  val proposes : pattern_keys -> keys -> bool
+  (* The name test on a proposition's names: NONE where it fails, otherwise for each placeholder
+     the candidates whose names of part 2 all occur *)
+  val name_test : pattern_keys -> string list -> int list list option
 
   (* For a dynamic fact, return its current members in the given context;
      for a static fact or a missing name, NONE.  Generalizes the previous
@@ -143,10 +171,9 @@ signature CONTEXT_CALLBACKS = sig
      add_thms_dynamic collection derivative_eq_intros). *)
   val dynamic_fact_members : Context.generic -> Facts.T -> string -> thm list option
 
-  (* Coercion constants to ignore in transparent pattern matching.
-     When a unary Const application (F $ X) has F in this set,
-     the matcher treats it as just X.
-     Mutable hash table — populate at session setup time via Strhashtab.update. *)
+  (* The coercions that the full match looks through and the keys leave out: where F is one, the
+     matcher treats F $ X as X.  Fixed when this file is loaded, never updated, so that an index
+     and a query read the same set (SEARCH_INDEX_PLAN.md §4.3). *)
   val coercion_ignores : unit Strhashtab.table
 
   val make_constants_callback : (Context.generic -> string -> bool) option -> context_unpacker -> Remote_Procedure_Calling.callback'
@@ -384,7 +411,20 @@ fun expand_abs t =
 
 fun get_names t = Term.add_const_names t (Term.add_free_names t []);
 
-val coercion_ignores : unit Strhashtab.table = Strhashtab.empty 8
+val coercion_ignores : unit Strhashtab.table =
+  let val tab = Strhashtab.empty 8
+  in
+    List.app (fn c => Strhashtab.update tab (c, ()))
+      [\<^unchecked_name>\<open>Nat.semiring_1_class.of_nat\<close>,
+       \<^unchecked_name>\<open>Int.ring_1_class.of_int\<close>,
+       \<^unchecked_name>\<open>Rat.field_char_0_class.of_rat\<close>,
+       \<^unchecked_name>\<open>Real_Vector_Spaces.of_real\<close>,
+       \<^unchecked_name>\<open>Rings.zero_neq_one_class.of_bool\<close>,
+       \<^unchecked_name>\<open>Extended_Nat.enat\<close>,
+       \<^unchecked_name>\<open>Extended_Real.ereal.ereal\<close>,
+       \<^unchecked_name>\<open>Extended_Nonnegative_Real.ennreal\<close>];
+    tab
+  end
 
 fun matches_subterm ctxt (pat, obj) =
   let
@@ -401,7 +441,7 @@ fun matches_subterm ctxt (pat, obj) =
 
 (* --- Relaxed pattern matching / unification ---
    "relaxed" = (a) type-agnostic (ignores types), (b) coercion-transparent
-   (skips the unary coercion wrappers registered in coercion_ignores, e.g.
+   (skips the unary coercion wrappers of coercion_ignores, e.g.
    of_nat/of_int/of_real/…).  The matchers here are copied from PLPR_Pattern
    (Performant_Isabelle_ML/library/pattern.ML) with typ_match removed and the
    coercion-skip added; unify_relaxed below is the analogous relaxed copy of the
@@ -1049,6 +1089,181 @@ fun matches_subterm_relaxed ctxt ignores (p as {term, table, holes, lifted} : pa
         (map (fn (_, cs) => 0 upto length cs - 1) table)
     in subterm_walk ctxt (#found o at) end
 
+
+(* --- The keys of a term (SEARCH_INDEX_PLAN.md §4.3) and of a pattern as read (§6) --- *)
+
+(* a pair: a constant, the position of one of its arguments from it, and that argument's head *)
+type key_pair = string * int * string
+type keys = {names: string list, pairs: key_pair list}
+
+val key_pair_ord = prod_ord fast_string_ord (prod_ord int_ord fast_string_ord) o
+  apply2 (fn (c, i, d) => (c, (i, d)))
+
+(* each application of a coercion to an argument replaced by the argument *)
+fun coercion_free ignores =
+  let
+    fun erase (Abs (x, T, b)) = Abs (x, T, erase b)
+      | erase (f $ u) =
+          (case f of
+            Const (c, _) => if Strhashtab.defined ignores c then erase u else f $ erase u
+          | _ => erase f $ erase u)
+      | erase t = t
+  in erase end
+
+fun app_pairs head_of_arg t acc =
+  let
+    val (h, args) = strip_comb t
+    val acc' =
+      (case h of
+        Const (c, _) =>
+          fold_index (fn (i, a) => (case head_of_arg a of SOME d => cons (c, i, d) | NONE => I)) args acc
+      | Abs (_, _, b) => app_pairs head_of_arg b acc
+      | _ => acc)
+  in fold (app_pairs head_of_arg) args acc' end
+
+(* A proposition's keys: its names as it stands; its pairs from the coercion-free copy of its
+   beta-normal form, an abstraction's heads being those of its body *)
+fun keys_of_prop ignores t : keys =
+  let
+    fun head (Abs (_, _, b)) = head b
+      | head a = (case head_of a of Const (d, _) => SOME d | _ => NONE)
+  in
+    {names = get_names t,
+     pairs = sort_distinct key_pair_ord (app_pairs head (coercion_free ignores (Envir.beta_norm t)) [])}
+  end
+
+(* A prepared pattern's keys, coercions aside *)
+fun keys_of_pattern ignores t : keys =
+  let
+    val co = Strhashtab.defined ignores
+    fun head a = (case head_of a of Const (d, _) => if co d then NONE else SOME d | _ => NONE)
+    (*in the coercion-free copy a coercion has no argument, so it heads no pair*)
+    val pairs = app_pairs head (coercion_free ignores t) []
+  in {names = filter_out co (get_names t), pairs = sort_distinct key_pair_ord pairs} end
+
+fun keys_minus ({names, pairs} : keys) ({names = n', pairs = p'} : keys) : keys =
+  {names = subtract (op =) n' names, pairs = subtract (op =) p' pairs}
+fun keys_ask ({names, pairs} : keys) = not (null names andalso null pairs)
+
+(* The keys of a pattern as read in three parts: of every reading; of each candidate of each
+   placeholder; of each combination of candidates of two nested placeholders, by the indices of
+   the outer and the inner one.  any_of: NONE where some part asks something; otherwise the names
+   of the term and of the candidates, coercions aside, one of which a proposition must hold
+   (none: the pattern asks no name and is rejected). *)
+type pattern_keys =
+  {every: keys, candidates: keys list list, nested: ((int * int) * keys list) list,
+   any_of: string list option}
+
+(* which of the first n arguments a candidate keeps: one after its leading abstractions, or one
+   whose bound variable occurs in its body; none where it applies one of them *)
+fun candidate_keeps n cand =
+  let
+    fun strip k (Abs (_, _, b)) = strip (k + 1) b
+      | strip k b = (k, b)
+    val (k, body) = strip 0 cand
+    val m = Int.min (k, n)
+    fun applied d t =
+      let val (h, args) = strip_comb t
+      in
+        (case h of
+          Bound i => not (null args) andalso i >= d + (k - m) andalso i < d + k
+        | Abs (_, _, b) => applied (d + 1) b
+        | _ => false) orelse exists (applied d) args
+      end
+    val head_gets_more = n > k andalso (case body of Bound _ => true | _ => false)
+  in
+    if applied 0 body orelse head_gets_more then K false
+    else (fn i => i >= k orelse Term.loose_bvar1 (body, k - 1 - i))
+  end
+
+fun keys_of_pattern_as_read ignores ({term, table, ...} : pattern_as_read) : pattern_keys =
+  let
+    val index = Vartab.make (map_index (fn (i, (xi, _)) => (xi, i)) table)
+    fun ph_of t = (case head_of t of Var (xi, _) => Vartab.lookup index xi | _ => NONE)
+    val maxidx = fold (fn (_, cs) => fold (curry Int.max o maxidx_of_term) cs) table (maxidx_of_term term)
+    val serial = Unsynchronized.ref maxidx
+    fun fresh () = (serial := !serial + 1; Var (("k", !serial), dummyT))
+    fun kept_by_all p n =
+      let val ks = map (candidate_keeps n) (#2 (nth table p)) in fn i => forall (fn k => k i) ks end
+    (*step 2: in a placeholder not read, an argument that one of its candidates does not keep is
+      replaced by a fresh variable*)
+    fun open_up t =
+      (case ph_of t of
+        SOME p =>
+          let
+            val (h, args) = strip_comb t
+            val kept = kept_by_all p (length args)
+          in list_comb (h, map_index (fn (i, a) => if kept i then open_up a else fresh ()) args) end
+      | NONE =>
+          (case t of
+            f $ u => open_up f $ open_up u
+          | Abs (x, T, b) => Abs (x, T, open_up b)
+          | _ => t))
+    (*step 1: the placeholders read filled, beta-normal; step 3: prepared as a run's term*)
+    fun keys_at choices =
+      let val s = map (fn (p, c) => let val (xi, cs) = nth table p in (xi, nth cs c) end) choices
+      in keys_of_pattern ignores (prepare_pattern (open_up (Envir.beta_norm (Term.subst_Vars s term)))) end
+    val every = keys_at []
+    val candidates =
+      map_index (fn (p, (_, cs)) => map_index (fn (c, _) => keys_minus (keys_at [(p, c)]) every) cs) table
+    (*the placeholders that stand inside an argument of another*)
+    fun nested t acc =
+      let
+        val (h, args) = strip_comb t
+        val acc' =
+          (case ph_of t of
+            SOME p =>
+              let
+                val qs = fold (Term.fold_aterms (fn Var (xi, _) =>
+                  (case Vartab.lookup index xi of SOME q => insert (op =) q | NONE => I) | _ => I)) args []
+              in fold (fn q => insert (op =) (p, q)) qs acc end
+          | NONE => (case h of Abs (_, _, b) => nested b acc | _ => acc))
+      in fold nested args acc' end
+    val nested_keys =
+      rev (nested term []) |> map (fn (p, q) => ((p, q),
+        maps (fn c => map (fn d =>
+            keys_minus (keys_minus (keys_minus (keys_at [(p, c), (q, d)]) every)
+              (nth (nth candidates p) c)) (nth (nth candidates q) d))
+          (0 upto length (#2 (nth table q)) - 1)) (0 upto length (#2 (nth table p)) - 1)))
+    val asks =
+      keys_ask every orelse exists (forall keys_ask) candidates orelse
+      exists (forall keys_ask o #2) nested_keys
+    val any_of =
+      if asks then NONE
+      else
+        SOME (fold (fn t => fold (insert (op =)) (get_names t)) (term :: maps #2 table) []
+          |> filter_out (Strhashtab.defined ignores))
+  in {every = every, candidates = candidates, nested = nested_keys, any_of = any_of} end
+
+(* Whether a proposition with these keys is proposed by the lookup of the pattern's keys *)
+fun proposes ({every, candidates, nested, any_of} : pattern_keys) ({names, pairs} : keys) =
+  let
+    fun has ({names = ns, pairs = ps} : keys) =
+      subset (op =) (ns, names) andalso subset (op =) (ps, pairs)
+  in
+    (case any_of of
+      NONE => has every andalso forall (exists has) candidates andalso forall (exists has o #2) nested
+    | SOME ns => exists (member (op =) names) ns)
+  end
+
+(* The name test (§5.4) on a proposition's names: NONE where it fails, otherwise for each
+   placeholder the candidates whose names of part 2 all occur *)
+fun name_test ({every, candidates, any_of, ...} : pattern_keys) prop_names =
+  let
+    fun occur ns = subset (op =) (ns, prop_names)
+    fun left [] acc = SOME (rev acc)
+      | left (ks :: rest) acc =
+          (case map_filter (fn (c, k : keys) => if occur (#names k) then SOME c else NONE) (map_index I ks) of
+            [] => NONE
+          | cs => left rest (cs :: acc))
+  in
+    (case any_of of
+      NONE => if occur (#names every) then left candidates [] else NONE
+    | SOME ns =>
+        if exists (member (op =) prop_names) ns then SOME (map (fn ks => 0 upto length ks - 1) candidates)
+        else NONE)
+  end
+
 end (* local *)
 
 
@@ -1285,9 +1500,9 @@ fun type_matches_in_type typ_inst (type_pat_infos : (typ * string list) list) T 
   end
 
 (* A pattern c ?x1 ... ?xn with distinct variables, c no coercion: a beta-normal
-   proposition, as every fact's is, matches iff it holds c applied to n arguments or
-   more.  matches_subterm_relaxed ignores types, and an argument that is an abstraction
-   fits a variable applied to the bound variables.  Other patterns: NONE. *)
+   proposition, which mk_pattern_matcher gives it, matches iff it holds c applied to n
+   arguments or more.  matches_subterm_relaxed ignores types, and an argument that is an
+   abstraction fits a variable applied to the bound variables.  Other patterns: NONE. *)
 fun simple_matcher ignores pat =
   (case strip_comb pat of
     (Const (c, _), args) =>
@@ -1301,36 +1516,94 @@ fun simple_matcher ignores pat =
         in SOME (exists_subterm (applied (length args))) end
   | _ => NONE)
 
-(* Build a prop filter from parsed term/type patterns.
-   Returns (term -> bool). Always true when both lists are empty.
-   Uses coercion-transparent matching: coercion wrappers in coercion_ignores
-   are skipped, and type matching is ignored. *)
-fun mk_prop_pattern_matcher ctxt (term_pats : term list) (type_pats : typ list) : term -> bool =
-  if null term_pats andalso null type_pats then (fn _ => true)
+(* Build a prop filter from patterns as read and type patterns: a proposition passes where it
+   fits every pattern and every type pattern; always where both lists are empty.  A reading that is
+   a constant applied to distinct variables, with no hole, is judged by simple_matcher (§5.6): the
+   pattern itself where it has no placeholder, and each candidate of a placeholder applied to
+   distinct variables that is the whole pattern.  The rest, the pattern or its other candidates,
+   goes to the name test and then to the search with the candidates the test leaves.
+   simple_matcher and the search judge the proposition in beta-normal form, made once; the name
+   test reads it as it stands.  Matching is coercion-transparent (the coercions of
+   coercion_ignores) and ignores types. *)
+fun mk_pattern_matcher ctxt (pats : pattern_as_read list) (type_pats : typ list) : term -> bool =
+  if null pats andalso null type_pats then (fn _ => true)
   else
     let val thy = Proof_Context.theory_of ctxt
         val typ_inst = Sign.typ_instance thy
         val ignores = coercion_ignores
-        fun prepare pat (simple, others) =
-          let val prepared = prepare_pattern pat in
-            (case simple_matcher ignores prepared of
-              SOME matches => (matches :: simple, others)
-            | NONE =>
-                (simple, (matches_subterm_relaxed ctxt ignores (plain_pattern pat),
-                  filter_out (Strhashtab.defined ignores) (get_names prepared)) :: others))
+        fun full (p as {table, holes, lifted, ...} : pattern_as_read) =
+          let
+            val keys = keys_of_pattern_as_read ignores p
+            val run =
+              if null table andalso Vartab.is_empty holes andalso Vartab.is_empty lifted
+              then K (matches_subterm_relaxed ctxt ignores p)
+              else
+                let val search = mk_search ignores {fit = K true, need_name = is_some (#any_of keys)} p
+                in fn left => subterm_walk ctxt (#found o search (Vector.fromList left)) end
+          in (name_test keys, run) end
+        (*each pattern: the simple matchers of its readings, one of which suffices, and the full
+          match of the rest*)
+        fun prepare (p as {term, table, holes, ...} : pattern_as_read) =
+          let
+            val is_ph = AList.defined (op =) table
+            fun simple t =
+              let val t' = prepare_pattern t
+              in
+                if Term.exists_subterm (fn Var (xi, _) => Vartab.defined holes xi orelse is_ph xi | _ => false) t'
+                then NONE else simple_matcher ignores t'
+              end
+            val distinct_vars = forall (fn Var (xi, _) => not (is_ph xi) | _ => false) andf
+              (not o has_duplicates (op aconv))
+          in
+            (case strip_comb term of
+              (Var (xi, _), args) =>
+                if is_ph xi andalso distinct_vars args then
+                  let
+                    val cands = the (AList.lookup (op =) table xi)
+                    val (ss, rest) = cands |> map (fn c => (c, simple (list_comb (c, args))))
+                      |> List.partition (is_some o #2)
+                  in
+                    (map (the o #2) ss,
+                     if null rest then NONE
+                     else SOME (full {term = term, table = AList.update (op =) (xi, map #1 rest) table,
+                       holes = holes, lifted = #lifted p}))
+                  end
+                else ([], SOME (full p))
+            | _ =>
+                (case if null table then simple term else NONE of
+                  SOME m => ([m], NONE)
+                | NONE => ([], SOME (full p))))
           end
-        val (simple, others) = fold_rev prepare term_pats ([], [])
-        fun match_others prop =
-          let val prop_names = get_names prop
-          in forall (fn (matches, names) =>
-               not (null names) andalso subset (op =) (names, prop_names) andalso matches prop) others
+        val matchers = map prepare pats
+        (*every reading is judged on the beta-normal form, made once; the name test reads the
+          proposition as it stands, as the name index does*)
+        fun match_prop prop =
+          let
+            val prop' = Envir.beta_norm prop
+            fun pending [] acc = SOME acc
+              | pending ((ss, f) :: rest) acc =
+                  if exists (fn m => m prop') ss then pending rest acc
+                  else (case f of NONE => NONE | SOME f' => pending rest (f' :: acc))
+          in
+            (case pending matchers [] of
+              NONE => false
+            | SOME [] => true
+            | SOME fulls =>
+                let
+                  val names = get_names prop
+                  val lefts = map (fn (test, _) => test names) fulls
+                in
+                  forall is_some lefts andalso
+                    ListPair.all (fn ((_, run), left) => run (the left) prop') (fulls, lefts)
+                end)
           end
         val type_pat_infos = mk_type_pat_infos type_pats
     in fn prop =>
-         forall (fn matches => matches prop) simple
-         andalso (null others orelse match_others prop)
+         (null pats orelse match_prop prop)
          andalso (null type_pats orelse type_matches_in_term typ_inst type_pat_infos prop)
     end
+
+fun mk_prop_pattern_matcher ctxt term_pats = mk_pattern_matcher ctxt (map plain_pattern term_pats)
 
 (* Permissive: returns types of *all* schematic Vars in the rule's prop, not
    only the inducted-on variable.  A more targeted extraction (e.g. only the
